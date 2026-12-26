@@ -3,6 +3,8 @@
 #include "include/util.h"
 #include "include/ioman.h"
 #include <png.h>
+#include <jpeglib.h>
+#include <setjmp.h>
 #include <errno.h>
 
 extern void *load0_png;
@@ -586,24 +588,125 @@ int texLoadInternal(GSTEXTURE *texture, int texId)
     return texLoadAll(texture, NULL, texId);
 }
 
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf jb;
+} tex_jpg_err_t;
+
+static void texJpgErrExit(j_common_ptr cinfo)
+{
+    longjmp(((tex_jpg_err_t *)cinfo->err)->jb, 1);
+}
+
+static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
+{
+    FILE *fp = fopen(filePath, "rb");
+    if (!fp)
+        return ERR_BAD_FILE;
+
+    struct jpeg_decompress_struct cinfo;
+    tex_jpg_err_t jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = texJpgErrExit;
+
+    if (setjmp(jerr.jb)) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        texFree(texture);
+        return ERR_BAD_FILE;
+    }
+
+    readStage = 2;
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, fp);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return ERR_BAD_FILE;
+    }
+
+    /* Hardware-fast DCT downscale so large HD JPGs fit safely in PS2 32MB RAM & VRAM */
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = 1;
+    if (cinfo.image_width > 1280 || cinfo.image_height > 960)
+        cinfo.scale_denom = 4;
+    else if (cinfo.image_width > 640 || cinfo.image_height > 480)
+        cinfo.scale_denom = 2;
+
+    cinfo.out_color_space = JCS_RGB;
+    cinfo.dct_method = JDCT_IFAST;
+    jpeg_start_decompress(&cinfo);
+
+    int w = (int)cinfo.output_width;
+    int h = (int)cinfo.output_height;
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) {
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return ERR_BAD_DIMENSION;
+    }
+
+    texPrepare(texture);
+    texture->Width = w;
+    texture->Height = h;
+    texture->PSM = GS_PSM_CT24;
+
+    if (texSizeValidate(texture->Width, texture->Height, texture->PSM) < 0) {
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        texFree(texture);
+        return ERR_BAD_DIMENSION;
+    }
+
+    readStage = 3;
+    size_t texSize = gsKit_texture_size_ee(w, h, GS_PSM_CT24);
+    texture->Mem = memalign(128, texSize);
+    if (!texture->Mem) {
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        return ERR_BAD_FILE;
+    }
+
+    readStage = 4;
+    u8 *dst = (u8 *)texture->Mem;
+    int rowStride = w * 3;
+    while ((int)cinfo.output_scanline < h) {
+        JSAMPROW rowPtr = dst + (size_t)cinfo.output_scanline * (size_t)rowStride;
+        jpeg_read_scanlines(&cinfo, &rowPtr, 1);
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    fclose(fp);
+
+    readStage = 6;
+    return 0;
+}
+
 int texDiscoverLoad(GSTEXTURE *texture, const char *path, int texId)
 {
+    static const char *exts[] = { "png", "jpg", "jpeg", "PNG", "JPG", "JPEG" };
     char filePath[256];
     readStage = 1; readExpected = -1; readReceived = 0;
 
     LOG("texDiscoverLoad(%s)\n", path);
 
-    if (texId != -1)
-        snprintf(filePath, sizeof(filePath), "%s%s.%s", path, internalDefault[texId].name, "png");
-    else
-        snprintf(filePath, sizeof(filePath), "%s.%s", path, "png");
+    for (int i = 0; i < 6; i++) {
+        if (texId != -1)
+            snprintf(filePath, sizeof(filePath), "%s%s.%s", path, internalDefault[texId].name, exts[i]);
+        else
+            snprintf(filePath, sizeof(filePath), "%s.%s", path, exts[i]);
 
-    int fd = open(filePath, O_RDONLY);
-    if (fd >= 0) {
-        // File found, load it
-        close(fd);
-        int result = texLoad(texture, filePath);
-        return result >= 0 ? 0 : result;
+        int fd = open(filePath, O_RDONLY);
+        if (fd >= 0) {
+            close(fd);
+            int isJpg = (i == 1 || i == 2 || i == 4 || i == 5);
+            int result = isJpg ? texLoadJpg(texture, filePath) : texLoad(texture, filePath);
+            if (result >= 0)
+                return 0;
+        }
     }
 
     return ERR_BAD_FILE;

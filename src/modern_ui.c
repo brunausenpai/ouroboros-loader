@@ -293,11 +293,20 @@ static void rotatingDisc(GSTEXTURE *t, int x, int y, int w, int h)
     rmDrawRotatedPixmap(t, x + (w - tw) / 2, y + (h - th) / 2, tw, th, seconds * 0.20943951f, gDefaultCol);
 }
 
+static GSTEXTURE *gLastBgTex = NULL;
+static int gBgFadeAlpha = 128;
+static submenu_list_t *gLastHeroItem = NULL;
+static menu_list_t *gLastSelectedDevice = NULL;
+
 void modernUIReset(void)
 {
     memset(records, 0, sizeof(records));
     for (int i = 0; i < UI_RECORDS; i++)
         for (int k = 0; k < UI_ARTS; k++) records[i].ids[k] = -1;
+    gLastBgTex = NULL;
+    gBgFadeAlpha = 128;
+    gLastHeroItem = NULL;
+    gLastSelectedDevice = NULL;
 }
 
 static ui_art_record *record(item_list_t *list, submenu_list_t *item)
@@ -926,10 +935,16 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     GSTEXTURE *cover, *bg, *logo, *disc;
     static int fontReady = 0;
     if (!fontReady) { barFont = fntLoadFile(NULL, 15); if (barFont < 0) barFont = FNT_DEFAULT; fontReady = 1; }
-    if (!selected || !selected->item) { emptyLibrary(first, selected, NULL); return; }
+    if (!selected || !selected->item) { gLastBgTex = NULL; gLastHeroItem = NULL; emptyLibrary(first, selected, NULL); return; }
+    if (gLastSelectedDevice != selected) {
+        gLastSelectedDevice = selected;
+        gLastBgTex = NULL;
+        gBgFadeAlpha = 24;
+        gLastHeroItem = NULL;
+    }
     list = selected->item->userdata;
     item = selected->item->current;
-    if (!item) { emptyLibrary(first, selected, list); return; }
+    if (!item) { gLastBgTex = NULL; gLastHeroItem = NULL; emptyLibrary(first, selected, list); return; }
 
     static unsigned nextCacheAttempt;
     if ((unsigned)guiFrameId >= nextCacheAttempt) {
@@ -951,35 +966,19 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     cover = texture(r, 0); bg = texture(r, 1); logo = texture(r, 2); disc = texture(r, 3);
     int hasBg = (bg && bg->Mem) ? 1 : 0;
 
-    /* 1. Full-bleed clean backdrop with smooth ~180ms crossfade between games */
-    static GSTEXTURE *curBgTex = NULL, *prevBgTex = NULL;
-    static int bgFadeAlpha = 128;
-    if (bg != curBgTex) {
-        if (curBgTex && curBgTex->Mem) prevBgTex = curBgTex;
-        curBgTex = bg;
-        bgFadeAlpha = (bg && bg->Mem) ? 16 : 128;
+    /* 1. Full-bleed clean backdrop with safe fade-in (never holds stale/freed prevBgTex across devices!) */
+    if (bg != gLastBgTex) {
+        gLastBgTex = bg;
+        gBgFadeAlpha = hasBg ? 20 : 128;
     }
-    if (bgFadeAlpha < 128) {
-        bgFadeAlpha += 12;
-        if (bgFadeAlpha >= 128) { bgFadeAlpha = 128; prevBgTex = NULL; }
-    }
-    /* Verify prevBgTex still belongs to a live art[1] cache slot before drawing */
-    int prevValid = 0;
-    if (prevBgTex && prevBgTex->Mem && art[1]) {
-        for (k = 0; k < art[1]->count; k++) {
-            if (&art[1]->content[k].texture == prevBgTex && !art[1]->content[k].qr) { prevValid = 1; break; }
-        }
-        if (!prevValid) prevBgTex = NULL;
+    if (gBgFadeAlpha < 128) {
+        gBgFadeAlpha += 14;
+        if (gBgFadeAlpha > 128) gBgFadeAlpha = 128;
     }
 
     modernUIBackground();
-    if (prevValid && bgFadeAlpha < 128) {
-        picture(prevBgTex, 0, 0, 640, 480, 0, 1, gDefaultCol);
-    }
     if (hasBg) {
-        picture(bg, 0, 0, 640, 480, 0, 1, rgba(128, 128, 128, bgFadeAlpha));
-    }
-    if (hasBg || (prevValid && bgFadeAlpha < 128)) {
+        picture(bg, 0, 0, 640, 480, 0, 1, rgba(128, 128, 128, gBgFadeAlpha));
         rmDrawRect(0, 0, 640, 480, rgba(5, 6, 8, 66));
     }
 
@@ -987,12 +986,11 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     libraryTopBar(first, selected, currentIdx, totalCount, hasBg);
 
     /* Smooth directional micro-slide when switching games up/down */
-    static submenu_list_t *lastHeroItem = NULL;
     static int lastHeroIdx = -1;
     static float heroSlideY = 0.0f;
-    if (lastHeroItem != item) {
-        heroSlideY = (lastHeroIdx >= 0 && currentIdx < lastHeroIdx) ? -12.0f : 12.0f;
-        lastHeroItem = item;
+    if (gLastHeroItem != item) {
+        heroSlideY = (gLastHeroItem && lastHeroIdx >= 0 && currentIdx < lastHeroIdx) ? -12.0f : 12.0f;
+        gLastHeroItem = item;
         lastHeroIdx = currentIdx;
     }
     heroSlideY *= 0.76f;

@@ -676,6 +676,8 @@ void submenuSort(submenu_list_t **submenu)
 
 static void menuNextH()
 {
+    if (!selected_item)
+        return;
     struct menu_list *next = selected_item->next;
     while (next != NULL && next->item->visible == 0)
         next = next->next;
@@ -690,6 +692,8 @@ static void menuNextH()
 
 static void menuPrevH()
 {
+    if (!selected_item)
+        return;
     struct menu_list *prev = selected_item->prev;
     while (prev != NULL && prev->item->visible == 0)
         prev = prev->prev;
