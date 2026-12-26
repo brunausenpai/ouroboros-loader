@@ -66,9 +66,13 @@
 | :---: | :---: |
 | ![Caixa PS2 3D](docs/assets/preview-box3d.png) | ![Interior e Disco](docs/assets/preview-interior.png) |
 
-| Leitor Nativo de Manual PDF | Cores ao Vivo & Aba Jogadores USB |
+| Leitor Nativo de Manual PDF | Animação de Inserção de Disco |
 | :---: | :---: |
-| ![Leitor de Manual PDF](docs/assets/preview-pdf.png) | ![Aba Jogadores USB](docs/assets/preview-players.png) |
+| ![Leitor de Manual PDF](docs/assets/preview-pdf.png) | ![Inserção de Disco](docs/assets/preview-launch.png) |
+
+| Cores de Destaque ao Vivo | Aba Jogadores USB |
+| :---: | :---: |
+| ![Cores de Destaque ao Vivo](docs/assets/preview-colors.png) | ![Aba Jogadores USB](docs/assets/preview-players.png) |
 
 ---
 
@@ -134,6 +138,9 @@ O Ouroboros Loader foi construído com base e inspiração em projetos open-sour
 - **[Ouroboros Manager](https://github.com/brunausenpai/ouroboros-manager)** (`brunausenpai`) — Aplicativo complementar oficial para gerenciar dispositivos PS2, baixar artes/metadados e converter manuais PDF para o Ouroboros Loader.
 - **Bibliotecas de Terceiros:** `libpng`, `libjpeg`, `zlib` e `FreeType` para decodificação nativa de imagens e manuais PDF no console.
 - **Referências de Mídia da Comunidade:** LaunchBox Games Database e VideoGameManual.
+
+> [!NOTE]
+> **Desenvolvimento Assistido por IA:** Inteligência Artificial (IA) foi utilizada como ferramenta de apoio na criação, desenvolvimento, documentação e testes deste projeto.
 
 ---
 

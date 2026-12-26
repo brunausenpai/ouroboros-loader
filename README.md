@@ -66,9 +66,13 @@
 | :---: | :---: |
 | ![3D PS2 Keep-Case](docs/assets/preview-box3d.png) | ![Amaray Interior & Disc](docs/assets/preview-interior.png) |
 
-| Native PS2 PDF Manual Reader | Live Accent Colors & USB Players |
+| Native PS2 PDF Manual Reader | Disc Insertion Launch Card |
 | :---: | :---: |
-| ![PDF Manual Reader](docs/assets/preview-pdf.png) | ![USB Players](docs/assets/preview-players.png) |
+| ![PDF Manual Reader](docs/assets/preview-pdf.png) | ![Disc Insertion Launch](docs/assets/preview-launch.png) |
+
+| Live Accent Colors | USB Players |
+| :---: | :---: |
+| ![Live Accent Colors](docs/assets/preview-colors.png) | ![USB Players](docs/assets/preview-players.png) |
 
 ---
 
@@ -134,6 +138,9 @@ Ouroboros Loader stands on the shoulders of amazing open-source projects and com
 - **[Ouroboros Manager](https://github.com/brunausenpai/ouroboros-manager)** (`brunausenpai`) — Official companion desktop tool for managing PS2 drives, scraping artwork, metadata, and converting PDF manuals for Ouroboros Loader.
 - **Third-Party Libraries:** `libpng`, `libjpeg`, `zlib`, and `FreeType` for native on-console artwork and PDF rendering.
 - **Community Media References:** LaunchBox Games Database & VideoGameManual for artwork and manual standards.
+
+> [!NOTE]
+> **AI-Assisted Development:** Artificial Intelligence (AI) tools were used to assist in the design, development, documentation, and testing of this project.
 
 ---
 
