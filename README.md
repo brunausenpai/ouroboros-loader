@@ -137,6 +137,13 @@ Ouroboros Loader stands on the shoulders of amazing open-source projects and com
 
 ---
 
+## Transparency Notice
+
+> [!NOTE]
+> **AI-Assisted Development:** Artificial Intelligence (AI) was used as a development tool during the creation, optimization, and documentation of Ouroboros Loader.
+
+---
+
 ## License
 
 Licensed under the **Academic Free License version 3.0 (AFL-3.0)**, following Open PS2 Loader. See [LICENSE](LICENSE) for details.

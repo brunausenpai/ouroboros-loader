@@ -137,6 +137,13 @@ O Ouroboros Loader foi construído com base e inspiração em projetos open-sour
 
 ---
 
+## Aviso de Transparência
+
+> [!NOTE]
+> **Desenvolvimento Assistido por IA:** Inteligência Artificial (IA) foi utilizada como ferramenta de apoio durante a criação, otimização e documentação do Ouroboros Loader.
+
+---
+
 ## Licença
 
 Distribuído sob a **Academic Free License version 3.0 (AFL-3.0)**, seguindo a licença original do Open PS2 Loader. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.
