@@ -20,12 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/brunausenpai/ouroboros-loader/releases/download/v1.0.0/Ouroboros_1.0_Showcase_EN.mp4">
-    <img src="docs/preview-en.gif" alt="Ouroboros Loader 1.0 Showcase Video (English)" width="820" />
-  </a><br />
-  <a href="https://github.com/brunausenpai/ouroboros-loader/releases/download/v1.0.0/Ouroboros_1.0_Showcase_EN.mp4"><strong>▶ Watch Full 1080p Showcase Video with Audio (English · MP4)</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/brunausenpai/ouroboros-loader/releases/download/v1.0.0/Ouroboros_1.0_Showcase_PT.mp4">🇧🇷 Português (MP4)</a>
+  <img src="docs/preview-en.gif" alt="Ouroboros Loader 1.0 Showcase (English)" width="820" />
 </p>
 
 ---
