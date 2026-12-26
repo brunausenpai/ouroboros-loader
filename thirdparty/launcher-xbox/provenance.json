@@ -1,0 +1,20 @@
+{
+  "source": "PS2-Launcher-v5.0.0.Black.screen.fix (1).ELF",
+  "source_sha256": "08ec0ba209430481b10f3f0711623c57c1c95ba8c9ba3e8bf991c129bef51002",
+  "modules": [
+    {
+      "name": "launcher_xboxusb",
+      "address": "0x461cf0",
+      "bytes": 12081,
+      "sha256": "c071bafe0fb987fea66dd06d9362afaea8bfdf6ec78595fa95757ef86e2ae19b",
+      "patched": false
+    },
+    {
+      "name": "launcher_usb_pademu",
+      "address": "0x455650",
+      "bytes": 25821,
+      "sha256": "5325580371d6b759bb8148420a95adff8f3c367035ab9c9bf9b63ad407c92543",
+      "patched": false
+    }
+  ]
+}

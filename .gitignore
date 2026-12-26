@@ -1,0 +1,20 @@
+# Build outputs
+obj/
+obj.*/
+asm/
+asm.*/
+*.o
+*.d
+*.a
+*.elf
+*.ELF
+*.notiopmod.*
+*.stripped.*
+OPNPS2LD*
+!thirdparty/**/*.irx
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
