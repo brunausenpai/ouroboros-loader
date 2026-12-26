@@ -19,6 +19,7 @@ void modernUIGetSelectedArt(menu_list_t *selected, GSTEXTURE **outCov, GSTEXTURE
 void modernUIHighlight(int x,int y,int w,int h,int editing);
 void modernUIPanel(int x,int y,int w,int h);
 void modernUIRoundedRect(int x,int y,int w,int h,int radius,u64 color);
+u64 modernUIAccentColor(int dim);
 void modernUIFrame(const char *title);
 void modernUIRow(int x,int y,int w,int h,int selected,int editing);
 void modernUIToggle(int x,int y,int on);

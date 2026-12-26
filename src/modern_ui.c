@@ -529,6 +529,15 @@ void modernUIRoundedRect(int x, int y, int w, int h, int radius, u64 color)
     panel(x, y, w, h, radius, color);
 }
 
+u64 modernUIAccentColor(int dim)
+{
+    int i = (gModernAccent >= 0 && gModernAccent < 12) ? gModernAccent : 7;
+    int r = accents[i][0], g = accents[i][1], b = accents[i][2];
+    if (dim == 1) return rgba((r * 58) / 100, (g * 58) / 100, (b * 58) / 100, 128);
+    if (dim == 2) return rgba(r / 2, g / 2, b / 2, 128); /* textTint for fntRenderString */
+    return rgba(r, g, b, 128);
+}
+
 static void floatingPanel(int x, int y, int w, int h)
 {
     panel(x, y + 6, w, h, 10, rgba(2, 4, 7, 104));

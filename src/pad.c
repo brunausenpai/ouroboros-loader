@@ -27,7 +27,7 @@ static float gAnalogLX = 0.0f, gAnalogLY = 0.0f, gAnalogRX = 0.0f, gAnalogRY = 0
 static float normStickAxis(u8 raw)
 {
     float v = ((float)raw - 127.5f) / 127.5f;
-    if (v > -0.22f && v < 0.22f) return 0.0f;
+    if (v > -0.15f && v < 0.15f) return 0.0f;
     return v;
 }
 
@@ -294,6 +294,7 @@ static int readPad(struct pad_data_t *pad)
         }
     }
 
+    int ds34Read = 0;
 #ifdef PADEMU
     if (ds34bt_get_status(pad->port) & DS34BT_STATE_RUNNING) {
         ret = ds34bt_get_data(pad->port, (u8 *)&pad->buttons.btns);
@@ -301,6 +302,7 @@ static int readPad(struct pad_data_t *pad)
         if (ret != 0) {
             newpdata |= 0xffff ^ pad->buttons.btns;
             padsRead++;
+            ds34Read = 1;
         }
     }
 
@@ -310,12 +312,17 @@ static int readPad(struct pad_data_t *pad)
         if (ret != 0) {
             newpdata |= 0xffff ^ pad->buttons.btns;
             padsRead++;
+            ds34Read = 1;
         }
     }
 #endif
     if (padsRead > 0) {
-        int analogValid = ((pad->buttons.mode & 0xF0) == 0x70 || (pad->buttons.mode & 0xF0) == 0x50 ||
-                           (pad->buttons.mode == 0 && (pad->buttons.ljoy_h != 0xFF || pad->buttons.rjoy_h != 0xFF)));
+        int notAllFF = (pad->buttons.ljoy_h != 0xFF || pad->buttons.ljoy_v != 0xFF ||
+                        pad->buttons.rjoy_h != 0xFF || pad->buttons.rjoy_v != 0xFF);
+        int notAll00 = (pad->buttons.ljoy_h != 0x00 || pad->buttons.ljoy_v != 0x00 ||
+                        pad->buttons.rjoy_h != 0x00 || pad->buttons.rjoy_v != 0x00);
+        int analogValid = ds34Read || ((pad->buttons.mode >> 4) == 0x07) || ((pad->buttons.mode >> 4) == 0x05) ||
+                          (notAllFF && notAll00);
         if (analogValid) {
             float lx = normStickAxis(pad->buttons.ljoy_h);
             float ly = normStickAxis(pad->buttons.ljoy_v);
@@ -382,6 +389,14 @@ int readPads()
     u32 xboxdata = launcherXboxPoll();
     paddata |= xboxdata;
     rslt |= xboxdata != 0;
+    {
+        float xlx = 0.0f, xly = 0.0f, xrx = 0.0f, xry = 0.0f;
+        launcherXboxGetAnalogs(&xlx, &xly, &xrx, &xry);
+        if (xlx != 0.0f) gAnalogLX = xlx;
+        if (xly != 0.0f) gAnalogLY = xly;
+        if (xrx != 0.0f) gAnalogRX = xrx;
+        if (xry != 0.0f) gAnalogRY = xry;
+    }
 #ifdef ULTIMATE2C
     u32 ultimateData = ultimate2cPoll();
     paddata |= ultimateData;

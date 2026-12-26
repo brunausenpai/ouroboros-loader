@@ -809,7 +809,8 @@ void keepcaseBox3DRenderLoading(void)
 {
     u64 inkW = kcRgba(124, 125, 127, 128);
     u64 inkM = kcRgba(92, 98, 112, 128);
-    u64 inkAcc = kcRgba(118, 36, 44, 128);
+    u64 inkAcc = modernUIAccentColor(2);
+    u64 colAcc = modernUIAccentColor(0);
 
     gDiscSpin += 0.14f;
     gClock += 1.0f / 60.0f;
@@ -825,9 +826,9 @@ void keepcaseBox3DRenderLoading(void)
     int cx = 88, cy = 144, cw = 464, ch = 192;
     modernUIPanel(cx, cy, cw, ch);
 
-    /* Top PS2 Optical Drive Slot Strip with Ouroboros Red Accent */
+    /* Top PS2 Optical Drive Slot Strip with active Ouroboros Accent */
     modernUIRoundedRect(cx + 20, cy + 14, cw - 40, 6, 3, kcRgba(3, 4, 6, 128));
-    modernUIRoundedRect(cx + 20, cy + 12, cw - 40, 2, 1, kcRgba(224, 42, 54, 128));
+    modernUIRoundedRect(cx + 20, cy + 12, cw - 40, 2, 1, colAcc);
 
     /* Left: Spinning Disc peeking behind Crisp Cover Art */
     GSTEXTURE *dTex = getDiscTex();
@@ -856,7 +857,7 @@ void keepcaseBox3DRenderLoading(void)
     float phase = 0.5f + 0.5f * sinf(gClock * 4.5f);
     int segW = barW / 3;
     int segX = barX + (int)(phase * (float)(barW - segW));
-    modernUIRoundedRect(segX, barY, segW, barH, 3, kcRgba(224, 42, 54, 128));
+    modernUIRoundedRect(segX, barY, segW, barH, 3, colAcc);
 
     modernUILabel(gUiFont, tx, cy + 142, tw, pt ? "Carregando jogo..." : "Loading game...", inkM);
 }
@@ -1037,8 +1038,8 @@ void keepcaseBox3DHandleInput(void)
         float rotYIn = ry + ly;
         if (fabsf(rotXIn) > 0.01f || fabsf(rotYIn) > 0.01f) {
             gAutoRot = 0;
-            gTargetYaw   += rotXIn * 3.2f * dt;
-            gTargetPitch += rotYIn * 2.0f * dt;
+            gTargetYaw   += rotXIn * 3.8f * dt;
+            gTargetPitch += rotYIn * 2.4f * dt;
         } else if (gAutoRot) {
             gTargetYaw += 0.85f * dt;
         }
@@ -1088,7 +1089,7 @@ void keepcaseBox3DRender(void)
 
         char pg[64];
         snprintf(pg, sizeof(pg), "%s %d/%d  ·  %d%%", pt ? "Pag" : "Page", gPdf.currentPage + 1, gPdf.pageCount, (int)(gPdf.zoom * 100.0f + 0.5f));
-        modernUILabel(gUiFont, 468, 13, 160, pg, kcRgba(118, 60, 64, 128));
+        modernUILabel(gUiFont, 468, 13, 160, pg, modernUIAccentColor(2));
 
         rmDrawRect(0, 438, 640, 42, kcRgba(10, 11, 14, 126));
         rmDrawRect(0, 438, 640, 1, kcRgba(38, 44, 56, 128));
@@ -1118,7 +1119,7 @@ void keepcaseBox3DRender(void)
         /* Matching Ouroboros OLED Launch Bezel (rounded panel!) */
         modernUIPanel(110, 356, 420, 108);
         modernUIRoundedRect(140, 372, 360, 6, 3, kcRgba(3, 4, 6, 128));
-        modernUIRoundedRect(140, 370, 360, 2, 1, kcRgba(224, 42, 54, 128));
+        modernUIRoundedRect(140, 370, 360, 2, 1, modernUIAccentColor(0));
         modernUILabel(gUiFont, 212, 392, 220, pt ? "Inserindo disco..." : "Inserting disc...", inkW);
         modernUILabel(gUiFont, 140, 418, 360, gGameTitle[0] ? gGameTitle : gGameId, inkM);
         return;
@@ -1175,7 +1176,7 @@ void keepcaseBox3DRender(void)
         for (int i = 0; i < 4; i++) {
             int foc = (gActionIdx == i);
             if (i == 0) {
-                modernUIRoundedRect(bx, dockY, widths[i], 34, 7, foc ? kcRgba(224, 42, 54, 128) : kcRgba(130, 28, 36, 128));
+                modernUIRoundedRect(bx, dockY, widths[i], 34, 7, foc ? modernUIAccentColor(0) : modernUIAccentColor(1));
                 if (foc) modernUIRoundedRect(bx + 12, dockY + 30, widths[i] - 24, 3, 1, kcRgba(255, 255, 255, 128));
                 modernUILabel(gUiFont, bx + 22, dockY + 9, widths[i] - 24, labels[i], inkW);
             } else {
@@ -1188,6 +1189,6 @@ void keepcaseBox3DRender(void)
 
     if (gToastTimer > 0) {
         modernUIPanel(90, 52, 460, 32);
-        modernUILabel(gUiFont, 108, 60, 424, gToast, kcRgba(224, 42, 54, 128));
+        modernUILabel(gUiFont, 108, 60, 424, gToast, modernUIAccentColor(2));
     }
 }

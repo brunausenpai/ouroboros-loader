@@ -15,6 +15,7 @@ static unsigned char request[64] __attribute__((aligned(64)));
 static unsigned char response[128] __attribute__((aligned(64)));
 static int enabled, pending, bound, retry, slot, command;
 static u32 buttons[2];
+static unsigned char stickBytes[2][4]; /* RX, RY, LX, LY */
 static int connected[2];
 static clock_t updated[2];
 static unsigned char rawDiagnostics[2][72];
@@ -55,11 +56,36 @@ static u32 decodeButtons(const unsigned char *data)
     return value;
 }
 
+void launcherXboxGetAnalogs(float *lx, float *ly, float *rx, float *ry)
+{
+    float outLX = 0.0f, outLY = 0.0f, outRX = 0.0f, outRY = 0.0f;
+    for (int i = 0; i < 2; i++) {
+        if (!enabled || !connected[i]) continue;
+        float rxx = ((float)stickBytes[i][0] - 127.5f) / 127.5f;
+        float ryy = ((float)stickBytes[i][1] - 127.5f) / 127.5f;
+        float lxx = ((float)stickBytes[i][2] - 127.5f) / 127.5f;
+        float lyy = ((float)stickBytes[i][3] - 127.5f) / 127.5f;
+        if (rxx > -0.15f && rxx < 0.15f) rxx = 0.0f;
+        if (ryy > -0.15f && ryy < 0.15f) ryy = 0.0f;
+        if (lxx > -0.15f && lxx < 0.15f) lxx = 0.0f;
+        if (lyy > -0.15f && lyy < 0.15f) lyy = 0.0f;
+        if (lxx != 0.0f) outLX = lxx;
+        if (lyy != 0.0f) outLY = lyy;
+        if (rxx != 0.0f) outRX = rxx;
+        if (ryy != 0.0f) outRY = ryy;
+    }
+    if (lx) *lx = outLX;
+    if (ly) *ly = outLY;
+    if (rx) *rx = outRX;
+    if (ry) *ry = outRY;
+}
+
 void launcherXboxStop(void)
 {
     enabled = 0;
     buttons[0] = buttons[1] = 0;
     connected[0] = connected[1] = 0;
+    memset(stickBytes, 128, sizeof(stickBytes));
 }
 
 /* Called after IOP reset/loading, when the previous RPC context is gone. */
@@ -106,6 +132,14 @@ u32 launcherXboxPoll(void)
             command = 2;
         } else {
             buttons[slot] = connected[slot] ? decodeButtons(response) : 0;
+            if (connected[slot]) {
+                stickBytes[slot][0] = response[2];
+                stickBytes[slot][1] = response[3];
+                stickBytes[slot][2] = response[4];
+                stickBytes[slot][3] = response[5];
+            } else {
+                stickBytes[slot][0] = stickBytes[slot][1] = stickBytes[slot][2] = stickBytes[slot][3] = 128;
+            }
             updated[slot] = now;
             slot ^= 1;
             command = 1;
