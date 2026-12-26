@@ -815,17 +815,10 @@ void guiShowNetConfig(void)
     diaSetString(diaNetConfig, NETCFG_SHARE_PASSWORD, gPCPassword);
     diaSetInt(diaNetConfig, NETCFG_ETHOPMODE, gETHOpMode);
 
-    // Update the spacer item between the OK and reconnect buttons (See dialogs.c).
-    if (gNetworkStartup == 0) {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 1);
-    } else if (gNetworkStartup >= ERROR_ETH_SMB_CONN) {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_RECONNECT));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
-    } else {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
-    }
+    // Always show both OK and Reconnect so the user can retry SMB anytime
+    // (whether SMB is connected, failed, or not yet started).
+    diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
+    diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 1);
 
     int result = diaExecuteDialog(diaNetConfig, -1, 1, &netConfigUpdater);
     if (result) {
@@ -848,8 +841,12 @@ void guiShowNetConfig(void)
         diaGetString(diaNetConfig, NETCFG_SHARE_USERNAME, gPCUserName, sizeof(gPCUserName));
         diaGetString(diaNetConfig, NETCFG_SHARE_PASSWORD, gPCPassword, sizeof(gPCPassword));
 
-        if (result == NETCFG_RECONNECT && gNetworkStartup < ERROR_ETH_SMB_CONN)
-            gNetworkStartup = ERROR_ETH_SMB_LOGON;
+        if (result == NETCFG_RECONNECT) {
+            if (gETHStartMode != START_MODE_AUTO)
+                gETHStartMode = START_MODE_AUTO;
+            if (ethGetObject(1) != NULL && gNetworkStartup < ERROR_ETH_SMB_CONN)
+                gNetworkStartup = ERROR_ETH_SMB_LOGON;
+        }
 
         applyConfig(-1, -1, 0);
     }

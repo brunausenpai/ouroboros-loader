@@ -254,19 +254,30 @@ static void picture(GSTEXTURE *t, int x, int y, int w, int h, int radius, int cr
         if (uw / vh > target) { float n = vh * target; u = (uw - n) / 2; uw = n; }
         else { float n = uw / target; v = (vh - n) / 2; vh = n; }
     }
+    int sw, sh;
+    rmGetScreenExtentsNative(&sw, &sh);
+    float sx = (float)sw / 640.0f, sy = (float)sh / 480.0f;
+    if (radius <= 0) {
+        rm_quad_t q;
+        q.ul.x = x * sx; q.ul.y = y * sy;
+        q.br.x = (x + w) * sx; q.br.y = (y + h) * sy;
+        q.ul.u = u; q.br.u = u + uw;
+        q.ul.v = v; q.br.v = v + vh;
+        q.color = tint; q.txt = t; rmDrawQuad(&q);
+        return;
+    }
     for (row = 0; row < h;) {
-        float band = 0.5f, inset = 0, d;
+        float band = 2.0f, inset = 0, d;
         rm_quad_t q;
         if (row >= radius && row < h - radius) band = h - 2 * radius;
         else {
-            d = row < radius ? radius - row - 0.25f : row - (h - radius) + 0.25f;
-            inset = radius - sqrtf(fmaxf(0, (float)(radius * radius) - d * d));
+            if (row < radius && row + band > radius) band = radius - row;
+            else if (row + band > h) band = h - row;
+            d = row < radius ? radius - (row + band * 0.5f) : (row + band * 0.5f) - (h - radius);
+            inset = radius - sqrtf(fmaxf(0.0f, (float)(radius * radius) - d * d));
         }
-        {
-            int sw, sh; rmGetScreenExtentsNative(&sw, &sh);
-            q.ul.x = (x + inset) * sw / 640.0f; q.ul.y = (y + row) * sh / 480.0f;
-            q.br.x = (x + w - inset) * sw / 640.0f; q.br.y = (y + row + band) * sh / 480.0f;
-        }
+        q.ul.x = (x + inset) * sx; q.ul.y = (y + row) * sy;
+        q.br.x = (x + w - inset) * sx; q.br.y = (y + row + band) * sy;
         q.ul.u = u + uw * inset / w; q.br.u = u + uw * (w - inset) / w;
         q.ul.v = v + vh * row / h; q.br.v = v + vh * (row + band) / h;
         q.color = tint; q.txt = t; rmDrawQuad(&q); row += band;
@@ -334,15 +345,48 @@ static ui_art_record *record(item_list_t *list, submenu_list_t *item)
     return &records[oldest];
 }
 
+static GSTEXTURE *texturePeek(ui_art_record *r, int kind)
+{
+    if (!gEnableArt || !r || !art[kind]) return NULL;
+    int id = r->ids[kind];
+    if (id < 0 || id >= art[kind]->count) return NULL;
+    cache_entry_t *e = &art[kind]->content[id];
+    if (e->UID != r->uids[kind]) return NULL;
+    e->demandedFrame = guiFrameId;
+    if (e->qr) return NULL;
+    if (e->lastUsed == 0) {
+        r->ids[kind] = -2;
+        return NULL;
+    }
+    e->lastUsed = guiFrameId > 0 ? guiFrameId : 1;
+    return &e->texture;
+}
+
+static int artSlotSettled(ui_art_record *r, int kind)
+{
+    if (!gEnableArt || !r || !art[kind]) return 1;
+    int id = r->ids[kind];
+    if (id == -2) return 1;
+    if (id < 0 || id >= art[kind]->count) return 0;
+    cache_entry_t *e = &art[kind]->content[id];
+    return (e->UID == r->uids[kind] && !e->qr);
+}
+
+static int artQueueBusy(void)
+{
+    for (int k = 0; k < 4; k++) {
+        if (!art[k]) continue;
+        for (int i = 0; i < art[k]->count; i++) {
+            if (art[k]->content[i].qr) return 1;
+        }
+    }
+    return 0;
+}
+
 static GSTEXTURE *texture(ui_art_record *r, int kind)
 {
     if (!gEnableArt || !r || !art[kind]) return NULL;
-    if (r->ids[kind] == -2 && r->retries[kind] < 2) {
-        if (!r->retryFrame[kind]) r->retryFrame[kind] = guiFrameId + 120;
-        if (guiFrameId >= r->retryFrame[kind]) {
-            r->ids[kind] = -1; r->retryFrame[kind] = 0; r->retries[kind]++;
-        }
-    }
+    if (r->ids[kind] == -2) return NULL;
     return cacheGetTexture(art[kind], r->list, &r->ids[kind], &r->uids[kind], r->startup);
 }
 
@@ -366,31 +410,6 @@ void modernUIGetSelectedArt(menu_list_t *selected, GSTEXTURE **outCov, GSTEXTURE
         GSTEXTURE *t = texture(r, 3);
         if (t && t->Mem) *outDisc = t;
     }
-}
-
-static int selectedArtSettled(ui_art_record *r)
-{
-    if (!r) return 0;
-    for (int k = 0; k < 4; k++) {
-        int id = r->ids[k];
-        if (id == -2) continue;
-        if (!art[k] || id < 0 || id >= art[k]->count) return 0;
-        cache_entry_t *e = &art[k]->content[id];
-        if (e->UID != r->uids[k] || e->qr) return 0;
-    }
-    return 1;
-}
-
-static int canWarmNeighbours(void)
-{
-    size_t bytes = 0;
-    for (int k = 0; k < UI_ARTS; k++) if (art[k]) for (int i = 0; i < art[k]->count; i++) {
-        GSTEXTURE *t = &art[k]->content[i].texture;
-        if (art[k]->content[i].qr) return 0;
-        if (t->Mem) bytes += gsKit_texture_size_ee(t->Width, t->Height, t->PSM);
-        if (t->Clut) bytes += 1024;
-    }
-    return bytes < 6 * 1024 * 1024;
 }
 
 static int coverPixel(GSTEXTURE *t, int x, int y, int rgb[3])
@@ -932,7 +951,7 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     submenu_list_t *item, *p, *thumbs[5];
     item_list_t *list;
     ui_art_record *r;
-    GSTEXTURE *cover, *bg, *logo, *disc;
+    GSTEXTURE *cover, *bg, *logo;
     static int fontReady = 0;
     if (!fontReady) { barFont = fntLoadFile(NULL, 15); if (barFont < 0) barFont = FNT_DEFAULT; fontReady = 1; }
     if (!selected || !selected->item) { gLastBgTex = NULL; gLastHeroItem = NULL; emptyLibrary(first, selected, NULL); return; }
@@ -950,7 +969,7 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     if ((unsigned)guiFrameId >= nextCacheAttempt) {
         int created = 0;
         for (k = 0; k < 4; k++) if (!art[k]) {
-            art[k] = cacheInitCache(k >= 2 ? -22 : -21, "ART", 1, patterns[k], k == 0 ? 11 : 3);
+            art[k] = cacheInitCache(k >= 2 ? -22 : -21, "ART", 1, patterns[k], k == 0 ? 11 : 2);
             if (art[k]) created = 1;
         }
         if (created) modernUIReset();
@@ -962,8 +981,25 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
         totalCount++;
     }
 
+    /* Non-blocking prioritized art loading for real PS2 USB 1.1 / SMB:
+     * While scrolling (guiInactiveFrames < 8), only display already-cached textures
+     * (0 I/O stalls -> locked 60fps scrolling). Once cursor rests, load strictly
+     * one asset at a time: Cover -> BG -> Logo -> Visible Thumbs.
+     */
     r = record(list, item);
-    cover = texture(r, 0); bg = texture(r, 1); logo = texture(r, 2); disc = texture(r, 3);
+    int canLoad = (guiInactiveFrames >= 8);
+    cover = texturePeek(r, 0);
+    bg    = texturePeek(r, 1);
+    logo  = texturePeek(r, 2);
+    if (canLoad) {
+        if (!artSlotSettled(r, 0)) {
+            if (!artQueueBusy()) cover = texture(r, 0);
+        } else if (!artSlotSettled(r, 1)) {
+            if (!artQueueBusy()) bg = texture(r, 1);
+        } else if (!artSlotSettled(r, 2)) {
+            if (!artQueueBusy()) logo = texture(r, 2);
+        }
+    }
     int hasBg = (bg && bg->Mem) ? 1 : 0;
 
     /* 1. Full-bleed clean backdrop with safe fade-in (never holds stale/freed prevBgTex across devices!) */
@@ -1002,11 +1038,17 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     for (i = 0; i < 2 && p->prev; i++) p = p->prev;
     for (i = 0; i < 5 && p; i++, p = p->next) thumbs[i] = p;
     int thumbCount = i;
+    int heroSettled = canLoad && artSlotSettled(r, 0) && artSlotSettled(r, 1) && artSlotSettled(r, 2);
+    int queuedThumb = 0;
     for (i = 0; i < thumbCount; i++) {
         int ty = 104 + i * 60;
         int tx = 56 - thumbw / 2;
         ui_art_record *tr = record(list, thumbs[i]);
-        GSTEXTURE *t = (thumbs[i] == item) ? cover : texture(tr, 0);
+        GSTEXTURE *t = (thumbs[i] == item) ? cover : texturePeek(tr, 0);
+        if (thumbs[i] != item && !t && heroSettled && !queuedThumb && !artSlotSettled(tr, 0) && !artQueueBusy()) {
+            t = texture(tr, 0);
+            queuedThumb = 1;
+        }
         if (thumbs[i] == item) {
             panel(tx - 2, ty - 2, thumbw + 4, 56, 8, accentColor());
         } else {
@@ -1030,7 +1072,6 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     picture(cover, cx, cy, cw, 286, 8, 1, gDefaultCol);
 
     /* 5. Right Column: Centered Clear Logo + Title (no spinning disc on main screen) */
-    (void)disc;
     int dx = cx + cw + 24;
     int dw = 616 - dx;
     if (logo && logo->Mem) {
@@ -1042,26 +1083,6 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
 
     /* 6. Editorial Full-Width Action Bar */
     libraryActionBar(hasBg);
-
-    /* Speculative warm-up for adjacent covers in vertical carousel */
-    if (guiInactiveFrames >= 8 && selectedArtSettled(r)) {
-        for (int side = 0; side < 2; side++) {
-            ui_art_record *near = record(list, side ? item->prev : item->next);
-            if (!near) continue;
-            for (int kind = 1; kind < 4; kind++) {
-                int id = near->ids[kind];
-                if (id >= 0 && art[kind] && id < art[kind]->count &&
-                    art[kind]->content[id].UID == near->uids[kind] &&
-                    art[kind]->content[id].qr) texture(near, kind);
-            }
-        }
-        static unsigned warmStep;
-        if (canWarmNeighbours()) {
-            unsigned step = warmStep++ % 6;
-            ui_art_record *near = record(list, step & 1 ? item->prev : item->next);
-            if (near) texture(near, 1 + step / 2);
-        }
-    }
 }
 
 static const char *cfgField(config_set_t *cfg, const char *key, const char *fallback)

@@ -600,9 +600,42 @@ static void texJpgErrExit(j_common_ptr cinfo)
 
 static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
 {
-    FILE *fp = fopen(filePath, "rb");
-    if (!fp)
+    int fd = open(filePath, O_RDONLY, 0);
+    if (fd < 0)
         return ERR_BAD_FILE;
+
+    readStage = 2;
+    int fileSize = lseek(fd, 0, SEEK_END);
+    readStage = 3;
+    readExpected = fileSize;
+    if (fileSize <= 0 || fileSize > (2 * 1024 * 1024) || lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return ERR_BAD_FILE;
+    }
+
+    u8 *fileBuf = (u8 *)malloc((size_t)fileSize);
+    if (!fileBuf) {
+        close(fd);
+        return ERR_BAD_FILE;
+    }
+
+    readStage = 4;
+    readReceived = 0;
+    int interrupted = 0;
+    while (readReceived < fileSize) {
+        int amount = fileSize - readReceived;
+        if (amount > 32768) amount = 32768;
+        int got = read(fd, fileBuf + readReceived, amount);
+        if (got < 0 && errno == EINTR && interrupted++ < 4) continue;
+        if (got <= 0) {
+            free(fileBuf);
+            close(fd);
+            return ERR_BAD_FILE;
+        }
+        readReceived += got;
+        interrupted = 0;
+    }
+    close(fd);
 
     struct jpeg_decompress_struct cinfo;
     tex_jpg_err_t jerr;
@@ -611,17 +644,17 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
 
     if (setjmp(jerr.jb)) {
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fileBuf);
         texFree(texture);
         return ERR_BAD_FILE;
     }
 
-    readStage = 2;
+    readStage = 5;
     jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
+    jpeg_mem_src(&cinfo, fileBuf, (unsigned long)fileSize);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fileBuf);
         return ERR_BAD_FILE;
     }
 
@@ -635,6 +668,8 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
 
     cinfo.out_color_space = JCS_RGB;
     cinfo.dct_method = JDCT_IFAST;
+    cinfo.do_fancy_upsampling = FALSE;
+    cinfo.do_block_smoothing = FALSE;
     jpeg_start_decompress(&cinfo);
 
     int w = (int)cinfo.output_width;
@@ -642,7 +677,7 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
     if (w <= 0 || h <= 0 || w > 1024 || h > 1024) {
         jpeg_finish_decompress(&cinfo);
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fileBuf);
         return ERR_BAD_DIMENSION;
     }
 
@@ -654,22 +689,20 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
     if (texSizeValidate(texture->Width, texture->Height, texture->PSM) < 0) {
         jpeg_finish_decompress(&cinfo);
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fileBuf);
         texFree(texture);
         return ERR_BAD_DIMENSION;
     }
 
-    readStage = 3;
     size_t texSize = gsKit_texture_size_ee(w, h, GS_PSM_CT24);
     texture->Mem = memalign(128, texSize);
     if (!texture->Mem) {
         jpeg_finish_decompress(&cinfo);
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fileBuf);
         return ERR_BAD_FILE;
     }
 
-    readStage = 4;
     u8 *dst = (u8 *)texture->Mem;
     int rowStride = w * 3;
     while ((int)cinfo.output_scanline < h) {
@@ -679,7 +712,7 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
 
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
-    fclose(fp);
+    free(fileBuf);
 
     readStage = 6;
     return 0;
@@ -687,27 +720,26 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
 
 int texDiscoverLoad(GSTEXTURE *texture, const char *path, int texId)
 {
-    static const char *exts[] = { "png", "jpg", "jpeg", "PNG", "JPG", "JPEG" };
     char filePath[256];
     readStage = 1; readExpected = -1; readReceived = 0;
 
     LOG("texDiscoverLoad(%s)\n", path);
 
-    for (int i = 0; i < 6; i++) {
-        if (texId != -1)
-            snprintf(filePath, sizeof(filePath), "%s%s.%s", path, internalDefault[texId].name, exts[i]);
-        else
-            snprintf(filePath, sizeof(filePath), "%s.%s", path, exts[i]);
+    if (texId != -1)
+        snprintf(filePath, sizeof(filePath), "%s%s.png", path, internalDefault[texId].name);
+    else
+        snprintf(filePath, sizeof(filePath), "%s.png", path);
 
-        int fd = open(filePath, O_RDONLY);
-        if (fd >= 0) {
-            close(fd);
-            int isJpg = (i == 1 || i == 2 || i == 4 || i == 5);
-            int result = isJpg ? texLoadJpg(texture, filePath) : texLoad(texture, filePath);
-            if (result >= 0)
-                return 0;
-        }
-    }
+    if (texLoad(texture, filePath) >= 0)
+        return 0;
+
+    if (texId != -1)
+        snprintf(filePath, sizeof(filePath), "%s%s.jpg", path, internalDefault[texId].name);
+    else
+        snprintf(filePath, sizeof(filePath), "%s.jpg", path);
+
+    if (texLoadJpg(texture, filePath) >= 0)
+        return 0;
 
     return ERR_BAD_FILE;
 }

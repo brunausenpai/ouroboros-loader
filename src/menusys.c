@@ -20,6 +20,7 @@
 #include "include/gui.h"
 #include "include/guigame.h"
 #include "include/system.h"
+#include "include/ethsupport.h"
 #include "include/ioman.h"
 #include "include/sound.h"
 #include <assert.h>
@@ -32,6 +33,7 @@ enum MENU_IDs {
     MENU_OSD_LANGUAGE_SETTINGS,
     MENU_PARENTAL_LOCK,
     MENU_NET_CONFIG,
+    MENU_NET_RECONNECT,
     MENU_NET_UPDATE,
     MENU_START_NBD,
     MENU_ABOUT,
@@ -294,6 +296,7 @@ static void menuInitMainMenu(void)
     submenuAppendItem(&mainMenu, -1, NULL, MENU_OSD_LANGUAGE_SETTINGS, _STR_OSD_SETTINGS);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_PARENTAL_LOCK, _STR_PARENLOCKCONFIG);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_NET_CONFIG, _STR_NETCONFIG);
+    submenuAppendItem(&mainMenu, -1, strstr(_l(_STR_BACK), "Voltar") ? "Reconectar SMB" : "Reconnect SMB", MENU_NET_RECONNECT, -1);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_NET_UPDATE, _STR_NET_UPDATE);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_START_NBD, _STR_STARTNBD);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_ABOUT, _STR_ABOUT);
@@ -964,6 +967,17 @@ void menuHandleInputMenu()
         } else if (id == MENU_NET_CONFIG) {
             if (menuCheckParentalLock() == 0)
                 guiShowNetConfig();
+        } else if (id == MENU_NET_RECONNECT) {
+            if (menuCheckParentalLock() == 0) {
+                if (gETHStartMode != START_MODE_AUTO)
+                    gETHStartMode = START_MODE_AUTO;
+                if (ethGetObject(1) != NULL && gNetworkStartup < ERROR_ETH_SMB_CONN)
+                    gNetworkStartup = ERROR_ETH_SMB_LOGON;
+                modernUIReset();
+                applyConfig(-1, -1, 0);
+                guiSwitchScreen(GUI_SCREEN_MAIN);
+                refreshMenuPosition();
+            }
         } else if (id == MENU_NET_UPDATE) {
             if (menuCheckParentalLock() == 0)
                 guiShowNetCompatUpdate();
@@ -1028,7 +1042,16 @@ void menuHandleInputMain()
         else if(getKey(KEY_RIGHT))menuNextH();
         else if(getKeyOn(KEY_START)){menuInitMainMenu();guiSwitchScreen(GUI_SCREEN_MENU);}
         else if(getKeyOn(KEY_SELECT)){
-            modernUIReset();selected_item->item->refresh(selected_item->item);
+            modernUIReset();
+            if (list && list->mode == ETH_MODE && gNetworkStartup != 0) {
+                if (gETHStartMode != START_MODE_AUTO)
+                    gETHStartMode = START_MODE_AUTO;
+                if (ethGetObject(1) != NULL && gNetworkStartup < ERROR_ETH_SMB_CONN)
+                    gNetworkStartup = ERROR_ETH_SMB_LOGON;
+                applyConfig(-1, -1, 0);
+            } else {
+                selected_item->item->refresh(selected_item->item);
+            }
         } else if(list && !list->enabled){
             if(getKeyOn(KEY_CROSS))selected_item->item->execCross(selected_item->item);
             else if(getKeyOn(KEY_CIRCLE))selected_item->item->execCircle(selected_item->item);

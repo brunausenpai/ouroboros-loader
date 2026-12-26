@@ -40,7 +40,7 @@ static int mainCategory(int id)
         case MENU_GFX_SETTINGS:return 0;
         case MENU_AUDIO_SETTINGS:return 1;
         case MENU_CONTROLLER_SETTINGS:return 2;
-        case MENU_NET_CONFIG:case MENU_NET_UPDATE:case MENU_START_NBD:return 3;
+        case MENU_NET_CONFIG:case MENU_NET_RECONNECT:case MENU_NET_UPDATE:case MENU_START_NBD:return 3;
         default:return 4;
     }
 }
