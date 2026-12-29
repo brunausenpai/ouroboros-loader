@@ -21,6 +21,10 @@
 #include <setjmp.h>
 #include <png.h>
 #include <jpeglib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#define NEWLIB_PORT_AWARE
+#include <fileXio_rpc.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846f
@@ -382,8 +386,27 @@ static void freeKcTex(KcTex *t)
     if (t) memset(t, 0, sizeof(*t));
 }
 
+static int kcIsSmbPath(const char *p)
+{
+    return (p && strncmp(p, "smb", 3) == 0);
+}
+
 static int fileExists(const char *p)
 {
+    if (!p || !*p) return 0;
+    if (kcIsSmbPath(p)) {
+        int fd = fileXioOpen(p, O_RDONLY, 0);
+        if (fd < 0) {
+            const char *colon = strchr(p, ':');
+            if (colon && colon[1] != '\\' && colon[1] != '/') {
+                char alt[256];
+                snprintf(alt, sizeof(alt), "%.*s\\%s", (int)(colon - p + 1), p, colon + 1);
+                fd = fileXioOpen(alt, O_RDONLY, 0);
+            }
+        }
+        if (fd >= 0) { fileXioClose(fd); return 1; }
+        return 0;
+    }
     int fd = open(p, O_RDONLY, 0);
     if (fd >= 0) { close(fd); return 1; }
     return 0;
@@ -492,7 +515,7 @@ static int findArtFile(const char *suffix, char *outPath, int outSz)
         if (fileExists(outPath)) return 1;
     }
     for (int e = 0; e < 2; e++) {
-        snprintf(outPath, outSz, "smb0:ART\\%s_%s.%s", gGameId, suffix, exts[e]);
+        snprintf(outPath, outSz, "smb0:\\ART\\%s_%s.%s", gGameId, suffix, exts[e]);
         if (fileExists(outPath)) return 1;
     }
     outPath[0] = '\0';
@@ -511,7 +534,7 @@ static int findManualFile(char *outPath, int outSz)
     }
     snprintf(outPath, outSz, "mass0:/ART/%s_MANUAL.pdf", gGameId);
     if (fileExists(outPath)) return 1;
-    snprintf(outPath, outSz, "smb0:ART\\%s_MANUAL.pdf", gGameId);
+    snprintf(outPath, outSz, "smb0:\\ART\\%s_MANUAL.pdf", gGameId);
     if (fileExists(outPath)) return 1;
     outPath[0] = '\0';
     return 0;
@@ -519,6 +542,37 @@ static int findManualFile(char *outPath, int outSz)
 
 static u8 *kcReadWholeFile(const char *path, int maxBytes, int *outSize)
 {
+    if (!path || !*path) return NULL;
+    if (kcIsSmbPath(path)) {
+        int fd = fileXioOpen(path, O_RDONLY, 0);
+        if (fd < 0) {
+            const char *colon = strchr(path, ':');
+            if (colon && colon[1] != '\\' && colon[1] != '/') {
+                char alt[256];
+                snprintf(alt, sizeof(alt), "%.*s\\%s", (int)(colon - path + 1), path, colon + 1);
+                fd = fileXioOpen(alt, O_RDONLY, 0);
+            }
+        }
+        if (fd < 0) return NULL;
+        int sz = fileXioLseek(fd, 0, SEEK_END);
+        if (sz <= 0 || sz > maxBytes || fileXioLseek(fd, 0, SEEK_SET) < 0) {
+            fileXioClose(fd);
+            return NULL;
+        }
+        u8 *buf = (u8 *)malloc((size_t)sz);
+        if (!buf) { fileXioClose(fd); return NULL; }
+        int gotTotal = 0;
+        while (gotTotal < sz) {
+            int chunk = sz - gotTotal;
+            if (chunk > 32768) chunk = 32768;
+            int n = fileXioRead(fd, buf + gotTotal, chunk);
+            if (n <= 0) { free(buf); fileXioClose(fd); return NULL; }
+            gotTotal += n;
+        }
+        fileXioClose(fd);
+        *outSize = sz;
+        return buf;
+    }
     int fd = open(path, O_RDONLY, 0);
     if (fd < 0) return NULL;
     int sz = lseek(fd, 0, SEEK_END);

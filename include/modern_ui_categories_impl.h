@@ -144,6 +144,41 @@ void modernUICategories(const char *title, const char *subtitle, submenu_list_t 
         }
         solid(24, 90, 592, 1, hairlineColor());
         topY = 104;
+    } else if (!game && group == 4) {
+        /* Compact System Diagnostics Strip (MC1 Free Space · Ember Status · Build v1.2) */
+        int pt = categoryPortuguese();
+        int mcFree = ouroborosGetMc1FreeKB();
+        char emberSt[48];
+        int hasEmber = emberUIDetectStatus(emberSt, sizeof(emberSt));
+
+        int px = 24;
+        const char *verTxt = "Ouroboros v1.2";
+        int vw = barWidth(verTxt) + 16;
+        panel(px, 60, vw, 24, 6, focusColor());
+        fntRenderString(barFont, px + vw / 2, 64, ALIGN_HCENTER, 0, 0, verTxt, textTint(accentColor()));
+        px += vw + 8;
+
+        char mcTxt[48];
+        if (mcFree >= 0)
+            snprintf(mcTxt, sizeof(mcTxt), pt ? "MC1: %d.%d MB livre" : "MC1: %d.%d MB free", mcFree / 1024, (mcFree % 1024) * 10 / 1024);
+        else
+            snprintf(mcTxt, sizeof(mcTxt), pt ? "MC1: --" : "MC1: --");
+        int mw = barWidth(mcTxt) + 16;
+        u64 mcBg = (mcFree >= 2048) ? rgba(16, 42, 28, 128) : ((mcFree >= 0) ? rgba(48, 36, 14, 128) : rowSurfaceColor());
+        u64 mcInk = (mcFree >= 2048) ? rgba(178, 244, 202, 128) : ((mcFree >= 0) ? rgba(248, 218, 120, 128) : mutedInkColor());
+        panel(px, 60, mw, 24, 6, mcBg);
+        fntRenderString(barFont, px + mw / 2, 64, ALIGN_HCENTER, 0, 0, mcTxt, textTint(mcInk));
+        px += mw + 8;
+
+        char embTxt[64];
+        snprintf(embTxt, sizeof(embTxt), "Ember PS1: %s", emberSt);
+        int ew = barWidth(embTxt) + 16;
+        panel(px, 60, ew, 24, 6, hasEmber ? rgba(16, 42, 28, 128) : rowSurfaceColor());
+        fntRenderString(barFont, px + ew / 2, 64, ALIGN_HCENTER, 0, 0, embTxt,
+                        textTint(hasEmber ? rgba(178, 244, 202, 128) : mutedInkColor()));
+
+        solid(24, 90, 592, 1, hairlineColor());
+        topY = 98;
     }
 
     int total = 0, index = 0;
@@ -202,8 +237,16 @@ void modernUICategories(const char *title, const char *subtitle, submenu_list_t 
             modernUILabel(FNT_DEFAULT, 68, subY + 46, 220, categoryPortuguese() ? colorsPt[accent] : colorsEn[accent], textTint(inkColor()));
 
             modernUIPanel(328, subY, 288, 92);
-            modernUILabel(barFont, 344, subY + 14, 256, categoryPortuguese() ? "PROPORÇÃO DA TELA" : "SCREEN ASPECT", textTint(mutedInkColor()));
-            modernUILabel(FNT_DEFAULT, 344, subY + 46, 256, gWideScreen ? "16:9 Widescreen" : (categoryPortuguese() ? "4:3 Padrão" : "4:3 Standard"), textTint(inkColor()));
+            modernUILabel(barFont, 344, subY + 14, 256, categoryPortuguese() ? "TELA / AJUSTE CRT" : "SCREEN / CRT ADJUST", textTint(mutedInkColor()));
+            {
+                char scrLine[64];
+                snprintf(scrLine, sizeof(scrLine), "%s · X:%+d Y:%+d",
+                         gWideScreen ? "16:9" : "4:3", gXOff, gYOff);
+                modernUILabel(FNT_DEFAULT, 344, subY + 40, 256, scrLine, textTint(inkColor()));
+                char overLine[48];
+                snprintf(overLine, sizeof(overLine), "Overscan: %d.%d%%", gOverscan / 10, gOverscan % 10);
+                modernUILabel(barFont, 344, subY + 66, 256, overLine, textTint(mutedInkColor()));
+            }
         } else if (group == 2) {
             /* Live P1 / P2 status cards directly inside Controllers tab */
             usb_player_info devs[6];
@@ -229,7 +272,7 @@ void modernUICategories(const char *title, const char *subtitle, submenu_list_t 
 
     /* Multi-item categories: clean full-width modular cards with smooth animated focus */
     int slide = (int)(tabSlideOffset + 0.5f);
-    int maxVis = game ? 6 : 7;
+    int maxVis = (game || group == 4) ? 6 : 7;
     int start = index >= maxVis ? index - (maxVis - 1) : 0;
     int targetFocusY = topY + slide + (index - start) * 48;
     if (listFocusY < 0.0f) listFocusY = (float)targetFocusY;
@@ -380,6 +423,13 @@ void modernUICategories(const char *title, const char *subtitle, submenu_list_t 
 
 void modernUICategoryHints(void)
 {
+    if (categoryGame == 0 && categoryIndex == 0) {
+        /* Direct shortcut to Interactive CRT Screen Adjust on the Interface tab */
+        buttonHint(SQUARE_ICON, categoryPortuguese() ? "Ajustar CRT" : "CRT Adjust", 82, 448, 168);
+        buttonHint(gSelectButton == KEY_CIRCLE ? CIRCLE_ICON : CROSS_ICON, _l(_STR_SELECT), 268, 448, 146);
+        buttonHint(gSelectButton == KEY_CIRCLE ? CROSS_ICON : CIRCLE_ICON, _l(_STR_GAMES_LIST), 428, 448, 168);
+        return;
+    }
     if (categoryGame == 0 && categoryIndex == 2) {
         /* Direct shortcut to Players on the Controllers tab */
         buttonHint(SQUARE_ICON, categoryPortuguese() ? "Jogadores" : "Players", 92, 448, 148);

@@ -8,6 +8,8 @@
 #include "include/opl.h"
 #include "include/modern_ui.h"
 #include "include/ethsupport.h"
+#include "include/popssupport.h"
+#include "include/ember_ui.h"
 #include "include/ouroboros_anim.h"
 #include "include/usb_players.h"
 #include "modules/pademu/usb_player_order.h"
@@ -47,6 +49,10 @@ static int gSearchMatchIdx = 0, gSearchMatchTotal = 0;
 #define MAX_UI_FAVORITES 256
 static char gFavoriteIds[MAX_UI_FAVORITES][32];
 static int gFavoriteCount = 0;
+#define MAX_UI_PLAYSTATS 256
+static char gPlayStatIds[MAX_UI_PLAYSTATS][32];
+static int gPlayStatCounts[MAX_UI_PLAYSTATS];
+static int gPlayStatCount = 0;
 static int gInfoFullscreenShot = 0;
 
 /* 12 WCAG-calibrated accent colors (compatible with saved user configs). */
@@ -58,9 +64,12 @@ static const unsigned char accents[12][3] = {
 
 static u64 rgba(int r, int g, int b, int a) { return GS_SETREG_RGBA(r, g, b, a); }
 static int gFavOnlyFilter = 0;
+static int gSortMode = 0; /* 0 = A-Z (favs first), 1 = Most Played, 2 = Favorites Only */
 
 int modernUIGetFavFilter(void) { return gFavOnlyFilter; }
-void modernUISetFavFilter(int on) { gFavOnlyFilter = on ? 1 : 0; }
+void modernUISetFavFilter(int on) { gFavOnlyFilter = on ? 1 : 0; if (on) gSortMode = 2; else if (gSortMode == 2) gSortMode = 0; }
+int modernUIGetSortMode(void) { return gSortMode; }
+void modernUISetSortMode(int mode) { if (mode < 0 || mode > 2) mode = 0; gSortMode = mode; gFavOnlyFilter = (mode == 2) ? 1 : 0; }
 
 static int uiIsPt(void)
 {
@@ -613,6 +622,105 @@ static void buildFavoritesPath(char *out, size_t outSz, int usbFallback)
         snprintf(out, outSz, "%s/favorites.cfg", dir);
 }
 
+static void buildPlayStatsPath(char *out, size_t outSz, int usbFallback)
+{
+    if (usbFallback) {
+        snprintf(out, outSz, "mass0:/play_stats.cfg");
+        return;
+    }
+    const char *dir = configGetDir();
+    if (!dir || !*dir) {
+        snprintf(out, outSz, "mc0:OPL/play_stats.cfg");
+        return;
+    }
+    size_t len = strlen(dir);
+    char last = dir[len - 1];
+    if (last == '/' || last == '\\' || last == ':')
+        snprintf(out, outSz, "%splay_stats.cfg", dir);
+    else
+        snprintf(out, outSz, "%s/play_stats.cfg", dir);
+}
+
+static void modernUILoadPlayStats(void)
+{
+    gPlayStatCount = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        char path[256];
+        buildPlayStatsPath(path, sizeof(path), attempt);
+        config_set_t *cfg = configAlloc(0, NULL, path);
+        if (!cfg)
+            continue;
+        if (configRead(cfg)) {
+            for (struct config_value_t *p = cfg->head; p && gPlayStatCount < MAX_UI_PLAYSTATS; p = p->next) {
+                int cnt = atoi(p->val);
+                if (!p->key[0] || p->key[0] == '#' || cnt <= 0)
+                    continue;
+                snprintf(gPlayStatIds[gPlayStatCount], sizeof(gPlayStatIds[0]), "%s", p->key);
+                gPlayStatCounts[gPlayStatCount] = cnt;
+                gPlayStatCount++;
+            }
+            configFree(cfg);
+            if (gPlayStatCount > 0)
+                break;
+        } else {
+            configFree(cfg);
+        }
+    }
+}
+
+static void modernUISavePlayStats(void)
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        char path[256];
+        buildPlayStatsPath(path, sizeof(path), attempt);
+        config_set_t *cfg = configAlloc(0, NULL, path);
+        if (!cfg)
+            continue;
+        for (int i = 0; i < gPlayStatCount; i++)
+            configSetInt(cfg, gPlayStatIds[i], gPlayStatCounts[i]);
+        cfg->modified = 1;
+        int ok = configWrite(cfg);
+        configFree(cfg);
+        if (ok)
+            break;
+    }
+}
+
+int modernUIGetPlayCount(const char *startup)
+{
+    if (!startup || !*startup)
+        return 0;
+    char key[32];
+    snprintf(key, sizeof(key), "%.31s", startup);
+    for (int i = 0; i < gPlayStatCount; i++) {
+        if (strcasecmp(gPlayStatIds[i], key) == 0)
+            return gPlayStatCounts[i];
+    }
+    return 0;
+}
+
+void modernUIRecordPlay(const char *startup)
+{
+    if (!startup || !*startup || strcmp(startup, "SHARE") == 0)
+        return;
+    char key[32];
+    snprintf(key, sizeof(key), "%.31s", startup);
+    for (int i = 0; i < gPlayStatCount; i++) {
+        if (strcasecmp(gPlayStatIds[i], key) == 0) {
+            if (gPlayStatCounts[i] < 9999)
+                gPlayStatCounts[i]++;
+            modernUISavePlayStats();
+            return;
+        }
+    }
+    if (gPlayStatCount < MAX_UI_PLAYSTATS) {
+        snprintf(gPlayStatIds[gPlayStatCount], sizeof(gPlayStatIds[0]), "%s", key);
+        gPlayStatCounts[gPlayStatCount] = 1;
+        gPlayStatCount++;
+        modernUISavePlayStats();
+    }
+}
+
 void modernUILoadFavorites(void)
 {
     gFavoriteCount = 0;
@@ -636,6 +744,7 @@ void modernUILoadFavorites(void)
             configFree(cfg);
         }
     }
+    modernUILoadPlayStats();
 }
 
 static void modernUISaveFavorites(void)
@@ -825,15 +934,23 @@ static void libraryTopBar(menu_list_t *first, menu_list_t *selected, int current
         }
     }
 
-    /* Active Favorites-Only Filter gold pill in top bar */
+    /* Active Sort / Filter pill in top bar (Most Played or Favorites-Only) */
     if (gFavOnlyFilter) {
-        const char *favLbl = uiIsPt() ? "FAV" : "FAV";
+        const char *favLbl = "FAV";
         int pw = barWidth(favLbl) + rmWideScale(12) + 16;
         int px = rightEdge - pw;
         if (px > x + 6) {
             panel(px, 13, pw, 22, 6, rgba(46, 36, 12, 124));
             drawFavStar(px + 6, 18, 11, rgba(246, 206, 86, 128));
             fntRenderString(barFont, px + rmWideScale(11) + 10, 16, ALIGN_NONE, 0, 0, favLbl, textTint(rgba(250, 218, 112, 128)));
+        }
+    } else if (gSortMode == 1) {
+        const char *topLbl = uiIsPt() ? "TOP" : "TOP";
+        int pw = barWidth(topLbl) + 16;
+        int px = rightEdge - pw;
+        if (px > x + 6) {
+            panel(px, 13, pw, 22, 6, focusColor());
+            fntRenderString(barFont, px + pw / 2, 16, ALIGN_HCENTER, 0, 0, topLbl, textTint(accentColor()));
         }
     }
 }
@@ -1303,7 +1420,7 @@ static void emptyLibrary(menu_list_t *first, menu_list_t *selected, item_list_t 
     const char *hint = apps
         ? (pt ? "Adicione aplicativos na pasta APPS/ e atualize a lista." : "Add applications to APPS/ and refresh the list.")
         : pops
-            ? (pt ? "Coloque jogos .VCD e POPSTARTER.ELF na pasta POPS/." : "Place .VCD games and POPSTARTER.ELF in the POPS/ folder.")
+            ? (pt ? "Coloque jogos em EMBER/games/ (ember.elf + bios.bin) ou .VCD em POPS/." : "Place games in EMBER/games/ (ember.elf + bios.bin) or .VCD in POPS/.")
             : (list && list->mode == ETH_MODE)
                 ? (pt ? "Confira a conexão de rede e a pasta compartilhada." : "Check your network connection and shared folder.")
                 : (pt ? "Verifique o dispositivo conectado e as pastas CD/DVD." : "Check your connected device and CD/DVD folders.");
@@ -1509,6 +1626,7 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     {
         int isFav = r && modernUIIsFavorite(r->startup);
         int isPs1 = (list && list->mode == POPS_MODE);
+        int isEmber = isPs1 && popsIsItemEmber(item->item.id);
         const char *lastPlayedId = NULL;
         config_set_t *cfgLast = configGetByType(CONFIG_LAST);
         if (cfgLast) configGetStr(cfgLast, "last_played", &lastPlayedId);
@@ -1521,15 +1639,19 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
             if (isFav && isLastPlayed)
                 snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "FAVORITO  ·  ÚLTIMO JOGADO" : "FAVORITE  ·  LAST PLAYED");
             else if (isLastPlayed && isPs1)
-                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "PS1  ·  ÚLTIMO JOGADO" : "PS1  ·  LAST PLAYED");
+                snprintf(tagTxt, sizeof(tagTxt), "%s", isEmber
+                    ? (pt ? "EMBER  ·  ÚLTIMO JOGADO" : "EMBER  ·  LAST PLAYED")
+                    : (pt ? "PS1  ·  ÚLTIMO JOGADO" : "PS1  ·  LAST PLAYED"));
             else if (isLastPlayed)
                 snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "ÚLTIMO JOGADO" : "LAST PLAYED");
             else if (isFav && isPs1)
-                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "PS1  ·  FAVORITO" : "PS1  ·  FAVORITE");
+                snprintf(tagTxt, sizeof(tagTxt), "%s", isEmber
+                    ? (pt ? "EMBER  ·  FAVORITO" : "EMBER  ·  FAVORITE")
+                    : (pt ? "PS1  ·  FAVORITO" : "PS1  ·  FAVORITE"));
             else if (isFav)
                 snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "FAVORITO" : "FAVORITE");
             else
-                snprintf(tagTxt, sizeof(tagTxt), "PLAYSTATION 1  ·  VCD");
+                snprintf(tagTxt, sizeof(tagTxt), "%s", isEmber ? "PLAYSTATION 1  ·  EMBER" : "PLAYSTATION 1  ·  VCD");
 
             int starExtra = isFav ? (rmWideScale(14) + 6) : 0;
             int pw = barWidth(tagTxt) + 20 + starExtra;
@@ -1722,6 +1844,18 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
         }
         if (isFav) {
             drawFavStar(rightX - rmWideScale(15), 20, 15, rgba(242, 194, 72, 128));
+            rightX -= rmWideScale(15) + 10;
+        }
+        int plays = modernUIGetPlayCount(startupId);
+        if (plays > 0) {
+            char playPill[28];
+            snprintf(playPill, sizeof(playPill), pt ? "Jogado %dx" : "Played %dx", plays);
+            int pw = barWidth(playPill) + 14;
+            if (rightX - pw > 240) {
+                rightX -= pw;
+                panel(rightX, 17, pw, 22, 6, focusColor());
+                fntRenderString(barFont, rightX + pw / 2, 20, ALIGN_HCENTER, 0, 0, playPill, textTint(accentColor()));
+            }
         }
     }
 
@@ -1749,14 +1883,17 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
             if (vmodeBuf[c] >= 'a' && vmodeBuf[c] <= 'z') vmodeBuf[c] -= 32;
     }
 
-    /* Check active per-game features (VMC / GSM / Cheats) */
+    /* Check active per-game features (VMC / GSM / Cheats / Ember Multi-Disc & Cheats) */
     char vmcTmp0[32] = "", vmcTmp1[32] = "";
-    int gsmOn = 0, chtOn = 0;
+    int gsmOn = 0, chtOn = 0, emberMulti = 0, emberCheats = 0;
     if (itemConfig) {
         configGetVMC(itemConfig, vmcTmp0, sizeof(vmcTmp0), 0);
         configGetVMC(itemConfig, vmcTmp1, sizeof(vmcTmp1), 1);
         configGetInt(itemConfig, CONFIG_ITEM_ENABLEGSM, &gsmOn);
         configGetInt(itemConfig, CONFIG_ITEM_ENABLECHEAT, &chtOn);
+    }
+    if (list && list->mode == POPS_MODE && popsIsItemEmber(item->item.id)) {
+        popsGetEmberGameInfo(item->item.id, NULL, 0, NULL, 0, NULL, NULL, 0, &emberMulti, &emberCheats);
     }
     int hasVmc = (vmcTmp0[0] != '\0' || vmcTmp1[0] != '\0');
 
@@ -1764,13 +1901,15 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
     modernUIPanel(24, 72, 316, 172);
     modernUILabel(barFont, 40, 84, 152, pt ? "FICHA TÉCNICA" : "TECHNICAL SPECS", textTint(accentColor()));
 
-    /* Clean dark pills for Format, Media, Vmode, and active VMC/GSM/CHT */
+    /* Clean dark pills for Format, Media, Vmode, and active VMC/GSM/CHT/Ember features */
     int pillX = 326;
     const char *pills[5];
     int pillAccent[5], nPills = 0;
     if (*format)   { pills[nPills] = format; pillAccent[nPills++] = 1; }
     if (*media)    { pills[nPills] = media;  pillAccent[nPills++] = 0; }
     else if (vmodeMeta) { pills[nPills] = vmodeBuf; pillAccent[nPills++] = 0; }
+    if (emberMulti  && nPills < 5) { pills[nPills] = "MULTI"; pillAccent[nPills++] = 1; }
+    if (emberCheats && nPills < 5) { pills[nPills] = "CHT";   pillAccent[nPills++] = 1; }
     if (hasVmc && nPills < 5) { pills[nPills] = "VMC"; pillAccent[nPills++] = 1; }
     if (gsmOn  && nPills < 5) { pills[nPills] = "GSM"; pillAccent[nPills++] = 1; }
     if (chtOn  && nPills < 5) { pills[nPills] = "CHT"; pillAccent[nPills++] = 1; }

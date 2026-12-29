@@ -41,6 +41,13 @@
 
 #define NEWLIB_PORT_AWARE
 #include <fileXio_rpc.h> // fileXioInit, fileXioExit, fileXioDevctl
+#include <io_common.h>
+#include <elf-loader.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Exported by PS2SDK libelf-loader.a: launches an ELF WITHOUT resetting IOP (required by Ember!) */
+extern int LoadELFFromFileWithPartitionNoReset(const char *filename, const char *partition, int argc, char *argv[]);
 
 typedef struct
 {
@@ -1111,4 +1118,207 @@ int sysCheckVMC(const char *prefix, const char *sep, char *name, int createSize,
         }
     }
     return size;
+}
+
+/* Clean IOP launcher for Ember (PS1 emulator on PS2):
+ * 1. Reboots IOP cleanly to unload Ouroboros GUI drivers (freepad, freesio2, ds34usb/xboxusb GUI, audsrv).
+ * 2. Loads ONLY minimal storage drivers + usb_pademu/bt_pademu BEFORE Ember starts.
+ * 3. Launches ember.elf with argv[0]=full path, argv[1]=game folder, without resetting IOP again.
+ *    When Ember loads rom0:SIO2MAN + rom0:PADMAN, pademu automatically intercepts SIO2 transfers so
+ *    USB/BT controllers (Xbox/XInput, 8BitDo, DS3, DS4, DualSense, clones) work natively inside Ember.
+ */
+void sysLaunchEmberElf(const char *emberElfPath, const char *gameArg, int ownerMode, int bdmDevType, const char *hddPartition,
+                       int usePadEmu, int isBtPadEmu, u32 packedPadSettings, u32 padMacroSettings)
+{
+    char resolvedElf[256];
+    char gameFolder[160];
+    char partition[128];
+    int usbdLoaded = 0;
+
+    snprintf(resolvedElf, sizeof(resolvedElf), "%s", emberElfPath ? emberElfPath : "");
+    snprintf(gameFolder, sizeof(gameFolder), "%s", gameArg ? gameArg : "");
+    snprintf(partition, sizeof(partition), "%s", hddPartition ? hddPartition : "");
+
+    /* Step 1: Clean IOP reboot before loading Ember's inherited drivers */
+#ifdef PADEMU
+    launcherXboxStop();
+#ifdef ULTIMATE2C
+    ultimate2cStop();
+#endif
+    ds34usb_reset();
+    ds34bt_reset();
+#endif
+    fileXioExit();
+    SifExitIopHeap();
+    SifLoadFileExit();
+    SifExitRpc();
+
+    SifInitRpc(0);
+#ifdef _DTL_T10000
+    while (!SifIopReset("rom0:UDNL", 0))
+        ;
+#else
+    while (!SifIopReset("", 0))
+        ;
+#endif
+    dev9Initialized = 0;
+    dev9Loaded = 0;
+    dev9InitCount = 0;
+    while (!SifIopSync())
+        ;
+
+    SifInitRpc(0);
+    SifSetCmdBuffer(OplSifCmdbuffer, OPL_SIF_CMD_BUFF_SIZE);
+    sceCdInit(SCECdINoD);
+
+    SifLoadFileInit();
+    SifInitIopHeap();
+    sbv_patch_enable_lmb();
+    sbv_patch_disable_prefix_check();
+
+    if (sysLoadModuleLock < 0)
+        sysLoadModuleLock = sbCreateSemaphore();
+    memset((void *)&g_sysLoadedModBuffer[0], 0, MAX_MODULES * sizeof(void *));
+
+    /* Step 2: Load core file I/O (Ember auto-detects iomanX/fileXio) */
+    sysLoadModuleBuffer(&iomanx_irx, size_iomanx_irx, 0, NULL);
+    sysLoadModuleBuffer(&filexio_irx, size_filexio_irx, 0, NULL);
+
+    /* Step 3: Load USB/BT PADEMU BEFORE any sio2man or Ember loads rom0:SIO2MAN.
+     * IMPORTANT: usb_pademu.irx and bt_pademu.irx import smsutils (mips_memcpy/mips_memset)
+     * and usbd, so both MUST be loaded first! */
+#ifdef PADEMU
+    if (usePadEmu) {
+        sysLoadModuleBuffer(&smsutils_irx, size_smsutils_irx, 0, NULL);
+        if (sysLoadModuleBuffer(&usbd_irx, size_usbd_irx, 11, "thpri=2,3") == 0)
+            usbdLoaded = 1;
+
+        u32 cleanSettings = packedPadSettings & 0x00FFFFFFu; /* byte 3 (vmc) = 0 -> install own sio2man hook */
+        char args_for_pademu[8];
+        memcpy(args_for_pademu, &cleanSettings, 4);
+        memcpy(args_for_pademu + 4, &padMacroSettings, 4);
+
+        if (isBtPadEmu)
+            sysLoadModuleBuffer(&bt_pademu_irx, size_bt_pademu_irx, sizeof(args_for_pademu), args_for_pademu);
+        else
+            sysLoadModuleBuffer(&usb_pademu_irx, size_usb_pademu_irx, sizeof(args_for_pademu), args_for_pademu);
+    }
+#endif
+
+    /* Step 4: Load ONLY the clean storage driver(s) required for Ember's device */
+    if (ownerMode >= BDM_MODE && ownerMode <= BDM_MODE4) {
+        sysLoadModuleBuffer(&bdm_irx, size_bdm_irx, 0, NULL);
+        sysLoadModuleBuffer(&bdmfs_fatfs_irx, size_bdmfs_fatfs_irx, 0, NULL);
+
+        if (bdmDevType == BDM_TYPE_USB || bdmDevType == BDM_TYPE_UNKNOWN) {
+            if (!usbdLoaded) {
+                if (sysLoadModuleBuffer(&usbd_irx, size_usbd_irx, 0, NULL) == 0)
+                    usbdLoaded = 1;
+            }
+            sysLoadModuleBuffer(&usbmass_bd_irx, size_usbmass_bd_irx, 0, NULL);
+        }
+        if (bdmDevType == BDM_TYPE_ILINK || (bdmDevType == BDM_TYPE_UNKNOWN && gEnableILK)) {
+            sysLoadModuleBuffer(&iLinkman_irx, size_iLinkman_irx, 0, NULL);
+            sysLoadModuleBuffer(&IEEE1394_bd_irx, size_IEEE1394_bd_irx, 0, NULL);
+        }
+        if (bdmDevType == BDM_TYPE_SDC || (bdmDevType == BDM_TYPE_UNKNOWN && gEnableMX4SIO)) {
+            /* usb_pademu is already loaded, so sio2man_irx gets hooked immediately too */
+            sysLoadModuleBuffer(&sio2man_irx, size_sio2man_irx, 0, NULL);
+            sysLoadModuleBuffer(&mx4sio_bd_irx, size_mx4sio_bd_irx, 0, NULL);
+        }
+        if (bdmDevType == BDM_TYPE_ATA || (bdmDevType == BDM_TYPE_UNKNOWN && gEnableBdmHDD)) {
+            sysInitDev9();
+            sysLoadModuleBuffer(&ps2atad_irx, size_ps2atad_irx, 0, NULL);
+            sysLoadModuleBuffer(&xhdd_irx, size_xhdd_irx, 0, NULL);
+        }
+
+        fileXioInit();
+
+        /* Wait for BDM device enumeration using stat() (matching elf-loader's check) and handle mass unit shifts */
+        int ready = 0;
+        struct stat st;
+        for (int tries = 0; tries < 120 && !ready; tries++) {
+            if (stat(resolvedElf, &st) == 0) {
+                ready = 1;
+                break;
+            }
+            if (!strncmp(resolvedElf, "mass", 4) && resolvedElf[4] >= '0' && resolvedElf[4] <= '9' && resolvedElf[5] == ':') {
+                char probe[256];
+                for (int u = 0; u < 4; u++) {
+                    snprintf(probe, sizeof(probe), "mass%d:%s", u, resolvedElf + 6);
+                    if (stat(probe, &st) == 0) {
+                        snprintf(resolvedElf, sizeof(resolvedElf), "%s", probe);
+                        ready = 1;
+                        break;
+                    }
+                }
+            }
+            if (!ready)
+                usleep(50000);
+        }
+        if (usePadEmu)
+            usleep(250000);
+    } else if (ownerMode == HDD_MODE) {
+        static char hddarg[] = "-o\0" "4\0" "-n\0" "20";
+        static char pfsarg[] = "\0-o\0" "10\0" "-n\0" "40";
+        sysInitDev9();
+        sysLoadModuleBuffer(&ps2atad_irx, size_ps2atad_irx, 0, NULL);
+        sysLoadModuleBuffer(&ps2hdd_irx, size_ps2hdd_irx, sizeof(hddarg), hddarg);
+        sysLoadModuleBuffer(&ps2fs_irx, size_ps2fs_irx, sizeof(pfsarg), pfsarg);
+        fileXioInit();
+        if (partition[0]) {
+            char mountPart[128];
+            snprintf(mountPart, sizeof(mountPart), "%s", partition);
+            size_t plen = strlen(mountPart);
+            if (plen > 0 && mountPart[plen - 1] == ':')
+                mountPart[plen - 1] = '\0';
+            fileXioMount("pfs0:", mountPart, FIO_MT_RDWR);
+        }
+        if (usePadEmu)
+            usleep(400000);
+    } else if (ownerMode == ETH_MODE) {
+        fileXioInit();
+        ethReinitSmbForEmber();
+        /* Prefer forward slashes for Ember's argv[0] folder extraction if stat() accepts them on smb0: */
+        struct stat st;
+        char slashElf[256];
+        snprintf(slashElf, sizeof(slashElf), "%s", resolvedElf);
+        for (char *p = slashElf; *p; p++) {
+            if (*p == '\\')
+                *p = '/';
+        }
+        if (stat(slashElf, &st) == 0) {
+            snprintf(resolvedElf, sizeof(resolvedElf), "%s", slashElf);
+        } else if (stat(resolvedElf, &st) != 0) {
+            const char *colon = strchr(resolvedElf, ':');
+            if (colon && colon[1] != '\\' && colon[1] != '/') {
+                char altElf[256];
+                snprintf(altElf, sizeof(altElf), "%.*s/%s", (int)(colon - resolvedElf + 1), resolvedElf, colon + 1);
+                for (char *p = altElf; *p; p++)
+                    if (*p == '\\') *p = '/';
+                if (stat(altElf, &st) == 0)
+                    snprintf(resolvedElf, sizeof(resolvedElf), "%s", altElf);
+            }
+        }
+        if (usePadEmu)
+            usleep(300000);
+    } else {
+        SifLoadModule("rom0:SIO2MAN", 0, NULL);
+        SifLoadModule("rom0:MCMAN", 0, NULL);
+        SifLoadModule("rom0:MCSERV", 0, NULL);
+        fileXioInit();
+        if (usePadEmu)
+            usleep(350000);
+    }
+
+    /* Step 5: Execute ember.elf WITHOUT resetting IOP (argv[0] = resolvedElf, argv[1] = gameFolder).
+     * LoadELFFromFileWithPartitionNoReset preserves all loaded storage drivers + usb_pademu/bt_pademu! */
+    char *argv[1];
+    int argc = 0;
+    if (gameFolder[0]) {
+        argv[0] = gameFolder;
+        argc = 1;
+    }
+
+    LoadELFFromFileWithPartitionNoReset(resolvedElf, (ownerMode == HDD_MODE) ? partition : "", argc, argv);
 }

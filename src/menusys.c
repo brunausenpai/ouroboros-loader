@@ -21,6 +21,8 @@
 #include "include/guigame.h"
 #include "include/system.h"
 #include "include/ethsupport.h"
+#include "include/popssupport.h"
+#include "include/ember_ui.h"
 #include "include/ioman.h"
 #include "include/sound.h"
 #include <assert.h>
@@ -36,6 +38,8 @@ enum MENU_IDs {
     MENU_NET_RECONNECT,
     MENU_NET_UPDATE,
     MENU_START_NBD,
+    MENU_EMBER_SETTINGS,
+    MENU_UPDATE_BOOT_ELF,
     MENU_ABOUT,
     MENU_SAVE_CHANGES,
     MENU_EXIT,
@@ -300,6 +304,8 @@ static void menuInitMainMenu(void)
     submenuAppendItem(&mainMenu, -1, strstr(_l(_STR_BACK), "Voltar") ? "Reconectar SMB" : "Reconnect SMB", MENU_NET_RECONNECT, -1);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_NET_UPDATE, _STR_NET_UPDATE);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_START_NBD, _STR_STARTNBD);
+    submenuAppendItem(&mainMenu, -1, strstr(_l(_STR_BACK), "Voltar") ? "Configurações do Ember (PS1)" : "Ember Settings (PS1)", MENU_EMBER_SETTINGS, -1);
+    submenuAppendItem(&mainMenu, -1, strstr(_l(_STR_BACK), "Voltar") ? "Atualizar BOOT.ELF (MC1)" : "Update BOOT.ELF (MC1)", MENU_UPDATE_BOOT_ELF, -1);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_ABOUT, _STR_ABOUT);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_SAVE_CHANGES, _STR_SAVE_CHANGES);
     submenuAppendItem(&mainMenu, -1, NULL, MENU_EXIT, _STR_EXIT);
@@ -348,6 +354,16 @@ void menuInitAppMenu(void)
         submenuDestroy(&appMenu);
 
     int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+    if (selected_item && selected_item->item && selected_item->item->current) {
+        item_list_t *sup = selected_item->item->userdata;
+        if (sup && sup->mode == POPS_MODE && popsIsItemEmber(selected_item->item->current->item.id)) {
+            int hasCheats = 0;
+            popsGetEmberGameInfo(selected_item->item->current->item.id, NULL, 0, NULL, 0, NULL, NULL, 0, NULL, &hasCheats);
+            submenuAppendItem(&appMenu, -1, pt ? "Configurações do Ember (Este Jogo)" : "Ember Settings (This Game)", 3, -1);
+            if (hasCheats)
+                submenuAppendItem(&appMenu, -1, pt ? "Cheats do Ember (Cheats.txt)" : "Ember Cheats (Cheats.txt)", 4, -1);
+        }
+    }
     submenuAppendItem(&appMenu, -1, pt ? "Favoritar / Desfavoritar" : "Add / Remove Favorite", 2, -1);
     if (gEnableWrite) {
         submenuAppendItem(&appMenu, -1, NULL, 0, _STR_RENAME);
@@ -661,14 +677,25 @@ void submenuSortEx(submenu_list_t **submenu, item_list_t *support)
         while (tip->next) {
             submenu_list_t *nxt = tip->next;
 
+            int sortMode = modernUIGetSortMode();
             int fav1 = 0, fav2 = 0;
+            int play1 = 0, play2 = 0;
             if (support && support->itemGetStartup) {
-                fav1 = modernUIIsFavorite(support->itemGetStartup(support, tip->item.id));
-                fav2 = modernUIIsFavorite(support->itemGetStartup(support, nxt->item.id));
+                const char *s1 = support->itemGetStartup(support, tip->item.id);
+                const char *s2 = support->itemGetStartup(support, nxt->item.id);
+                if (sortMode == 1) {
+                    play1 = modernUIGetPlayCount(s1);
+                    play2 = modernUIGetPlayCount(s2);
+                } else {
+                    fav1 = modernUIIsFavorite(s1);
+                    fav2 = modernUIIsFavorite(s2);
+                }
             }
 
             int cmp;
-            if (fav1 != fav2) {
+            if (sortMode == 1 && play1 != play2) {
+                cmp = play2 - play1; /* Most Played floats to top */
+            } else if (sortMode != 1 && fav1 != fav2) {
                 cmp = fav2 - fav1; /* Favorites (1) float above non-favorites (0) */
             } else {
                 char *txt1 = submenuItemGetText(&tip->item);
@@ -740,37 +767,61 @@ static void menuEnsureValidFavSelection(void)
 static void menuToggleFavFilter(void)
 {
     int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
-    if (modernUIGetFavFilter()) {
-        modernUISetFavFilter(0);
-        sfxPlay(SFX_CANCEL);
-        modernUISetToastMsg(pt ? "Exibindo todos os jogos" : "Showing all games", 1);
+    if (!selected_item || !selected_item->item || !selected_item->item->submenu)
         return;
-    }
-    if (!selected_item || !selected_item->item || !selected_item->item->submenu) return;
     item_list_t *sup = selected_item->item->userdata;
-    if (!sup || !sup->itemGetStartup) return;
-    int favCount = 0;
+    if (!sup || !sup->itemGetStartup)
+        return;
+
+    int curMode = modernUIGetSortMode();
+    int playedCount = 0, favCount = 0;
     submenu_list_t *firstFav = NULL;
     for (submenu_list_t *p = selected_item->item->submenu; p; p = p->next) {
         const char *sid = sup->itemGetStartup(sup, p->item.id);
+        if (sid && modernUIGetPlayCount(sid) > 0)
+            playedCount++;
         if (sid && modernUIIsFavorite(sid)) {
             if (!firstFav) firstFav = p;
             favCount++;
         }
     }
-    if (favCount == 0) {
-        sfxPlay(SFX_CANCEL);
-        modernUISetToastMsg(pt ? "Nenhum favorito neste dispositivo (use L3)" : "No favorites on this device (press L3)", 0);
-        return;
+
+    int nextMode = 0;
+    if (curMode == 0) {
+        if (playedCount > 0) nextMode = 1;
+        else if (favCount > 0) nextMode = 2;
+        else {
+            sfxPlay(SFX_CANCEL);
+            modernUISetToastMsg(pt ? "Sem favoritos ou partidas registradas (L3 favorita)"
+                                   : "No favorites or play history yet (L3 favorites)", 0);
+            return;
+        }
+    } else if (curMode == 1) {
+        nextMode = (favCount > 0) ? 2 : 0;
+    } else {
+        nextMode = 0;
     }
-    modernUISetFavFilter(1);
-    if (!menuItemMatchesFav(selected_item->item->current) && firstFav) {
-        selected_item->item->current = firstFav;
-        selected_item->item->pagestart = firstFav;
+
+    modernUISetSortMode(nextMode);
+    if (selected_item->item->submenu) {
+        submenuSortEx(&selected_item->item->submenu, sup);
+        if (nextMode == 1) {
+            selected_item->item->current = selected_item->item->submenu;
+            selected_item->item->pagestart = selected_item->item->submenu;
+        } else if (nextMode == 2 && !menuItemMatchesFav(selected_item->item->current) && firstFav) {
+            selected_item->item->current = firstFav;
+            selected_item->item->pagestart = firstFav;
+        }
     }
+
     sfxPlay(SFX_CONFIRM);
     char msg[64];
-    snprintf(msg, sizeof(msg), pt ? "Somente Favoritos (%d)" : "Favorites Only (%d)", favCount);
+    if (nextMode == 1)
+        snprintf(msg, sizeof(msg), pt ? "Ordenação: Mais Jogados (%d)" : "Sort: Most Played (%d)", playedCount);
+    else if (nextMode == 2)
+        snprintf(msg, sizeof(msg), pt ? "Filtro: Somente Favoritos (%d)" : "Filter: Favorites Only (%d)", favCount);
+    else
+        snprintf(msg, sizeof(msg), "%s", pt ? "Ordenação: Todos (A–Z)" : "Sort: All Games (A–Z)");
     modernUISetToastMsg(msg, 1);
 }
 
@@ -1256,6 +1307,12 @@ void menuHandleInputMenu()
         mainMenuCurrent = categoryMove(mainMenu, mainMenuCurrent, direction, mainCategory);
     }
     modernUISetCategory(0, mainCategory(mainMenuCurrent->item.id));
+    if (mainCategory(mainMenuCurrent->item.id) == 0 && getKeyOn(KEY_SQUARE)) {
+        sfxPlay(SFX_CONFIRM);
+        ouroborosCrtCalibrate();
+        readPads();
+        return;
+    }
 #ifdef PADEMU
     if (mainCategory(mainMenuCurrent->item.id) == 2 && getKeyOn(KEY_SQUARE)) {
         sfxPlay(SFX_CONFIRM);
@@ -1327,6 +1384,12 @@ void menuHandleInputMenu()
         } else if (id == MENU_START_NBD) {
             if (menuCheckParentalLock() == 0)
                 handleLwnbdSrv();
+        } else if (id == MENU_EMBER_SETTINGS) {
+            if (menuCheckParentalLock() == 0)
+                emberUIEditGlobalSettings();
+        } else if (id == MENU_UPDATE_BOOT_ELF) {
+            if (menuCheckParentalLock() == 0)
+                ouroborosRunBootUpdater();
         } else if (id == MENU_ABOUT) {
             guiShowAbout();
         } else if (id == MENU_SAVE_CHANGES) {
@@ -1729,6 +1792,20 @@ void menuHandleInputAppMenu()
             menuDeleteGame(&appMenu);
         } else if (menuID == 2) {
             menuToggleCurrentFavorite();
+            guiSwitchScreen(GUI_SCREEN_MAIN);
+        } else if (menuID == 3 || menuID == 4) {
+            if (selected_item && selected_item->item && selected_item->item->current) {
+                char eDir[128], eSep[4], eFolder[128];
+                int eMode = 0;
+                int gid = selected_item->item->current->item.id;
+                const char *title = submenuItemGetText(&selected_item->item->current->item);
+                if (popsGetEmberGameInfo(gid, eDir, sizeof(eDir), eSep, sizeof(eSep), &eMode, eFolder, sizeof(eFolder), NULL, NULL)) {
+                    if (menuID == 3)
+                        emberUIEditGameSettings(eDir, eSep, eMode, eFolder, title);
+                    else
+                        emberUIEditGameCheats(eDir, eSep, eFolder, title);
+                }
+            }
             guiSwitchScreen(GUI_SCREEN_MAIN);
         }
         // so the exit press wont propagate twice

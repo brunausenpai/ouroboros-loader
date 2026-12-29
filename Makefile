@@ -103,7 +103,7 @@ PNG_ASSETS = load0 load1 load2 load3 load4 load5 load6 load7 usb usb_bd ilk_bd \
 	# unused icons - up down l1 l2 l3 r1 r2 r3
 
 GFX_OBJS = $(PNG_ASSETS:%=%_png.o) poeveticanew.o icon_sys.o icon_icn.o ouroboros_layers.o
-FRONTEND_OBJS += ouroboros_anim.o keepcase_box3d.o keepcase_pdf.o keepcase_case_art.o
+FRONTEND_OBJS += ouroboros_anim.o keepcase_box3d.o keepcase_pdf.o keepcase_case_art.o ember_ui.o
 
 AUDIO_OBJS =	boot.o cancel.o confirm.o cursor.o message.o transition.o bd_connect.o bd_disconnect.o
 

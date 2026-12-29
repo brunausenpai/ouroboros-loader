@@ -20,6 +20,7 @@
 #include <ps2sdkapi.h>   // lseek64
 
 #include "../modules/isofs/zso.h"
+#include "../modules/isofs/lz4.h"
 
 /// internal linked list used to populate the list from directory listing
 struct game_list_t
@@ -66,6 +67,8 @@ int isValidIsoName(char *name, int *pNameLen)
 
     // Minimum is 17 char, GameID (11) + "." (1) + filename (1 min.) + ".iso" (4)
     int size = strlen(name);
+    if (size < 5)
+        return 0;
     if (strcasecmp(&name[size - 4], ".iso") == 0 || strcasecmp(&name[size - 4], ".zso") == 0) {
         if ((size >= 17) && (name[4] == '_') && (name[8] == '.') && (name[11] == '.')) {
             *pNameLen = size - 16;
@@ -77,6 +80,199 @@ int isValidIsoName(char *name, int *pNameLen)
     }
 
     return 0;
+}
+
+/* Direct ISO9660 SYSTEM.CNF parser via fileXioOpen/Read (zero isofs.irx mount needed!).
+ * Works reliably over smb0: where fileXioMount("iso:") or fopen("iso:/SYSTEM.CNF;1") can fail. */
+static int sbParseBoot2Buffer(const char *cnf, int len, char *startup, int maxLen)
+{
+    const char *p = cnf;
+    const char *end = cnf + len;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            p++;
+        if (p + 5 <= end && strncasecmp(p, "BOOT2", 5) == 0) {
+            p += 5;
+            while (p < end && (*p == ' ' || *p == '\t'))
+                p++;
+            if (p < end && *p == '=') {
+                p++;
+                while (p < end && (*p == ' ' || *p == '\t'))
+                    p++;
+                /* Skip device prefix like cdrom0:\ */
+                const char *colon = p;
+                while (colon < end && *colon != ':' && *colon != '\r' && *colon != '\n')
+                    colon++;
+                if (colon < end && *colon == ':') {
+                    p = colon + 1;
+                    while (p < end && (*p == '\\' || *p == '/'))
+                        p++;
+                }
+                int n = 0;
+                while (p < end && *p != ';' && *p != '\r' && *p != '\n' && *p != ' ' && *p != '\t' && n < maxLen) {
+                    startup[n++] = *p++;
+                }
+                startup[n] = '\0';
+                return (n > 0) ? 0 : -1;
+            }
+        }
+        while (p < end && *p != '\n')
+            p++;
+    }
+    return -1;
+}
+
+static int sbOpenIsoDirect(const char *isoPath, int isSmb)
+{
+    int fd = fileXioOpen(isoPath, FIO_O_RDONLY, 0);
+    if (fd >= 0 || !isSmb)
+        return fd;
+
+    const char *colon = strchr(isoPath, ':');
+    if (colon) {
+        char alt[256];
+        if (colon[1] == '\\')
+            snprintf(alt, sizeof(alt), "%.*s%s", (int)(colon - isoPath + 1), isoPath, colon + 2);
+        else
+            snprintf(alt, sizeof(alt), "%.*s\\%s", (int)(colon - isoPath + 1), isoPath, colon + 1);
+        fd = fileXioOpen(alt, FIO_O_RDONLY, 0);
+        if (fd >= 0)
+            return fd;
+
+        /* Also try forward slashes */
+        snprintf(alt, sizeof(alt), "%s", isoPath);
+        for (char *c = alt; *c; c++)
+            if (*c == '\\')
+                *c = '/';
+        fd = fileXioOpen(alt, FIO_O_RDONLY, 0);
+    }
+    return fd;
+}
+
+/* Safe seek helper: uses proven 32-bit fileXioLseek for offsets < 2 GB (100% smbman compatible),
+ * falling back to fileXioLseek64 only for offsets >= 2 GB. */
+static int sbSeekDirect(int fd, s64 off)
+{
+    if (off >= 0 && off <= 0x7FFFFFFFLL)
+        return (fileXioLseek(fd, (int)off, FIO_SEEK_SET) == (int)off) ? 0 : -1;
+    return (fileXioLseek64(fd, off, FIO_SEEK_SET) == off) ? 0 : -1;
+}
+
+/* Read one 2048-byte ISO9660 sector directly via fileXio (supports BOTH raw .ISO and LZ4-compressed .ZSO!) */
+static int sbReadSectorDirect(int fd, int isZso, const ZISO_header *hdr, u32 lba, unsigned char *sec, unsigned char *zbuf)
+{
+    if (!isZso) {
+        s64 off = (s64)lba * 2048;
+        if (sbSeekDirect(fd, off) != 0)
+            return -1;
+        return (fileXioRead(fd, sec, 2048) == 2048) ? 0 : -1;
+    }
+
+    u32 idxOff = sizeof(ZISO_header) + lba * 4;
+    u32 idx[2];
+    if (sbSeekDirect(fd, (s64)idxOff) != 0)
+        return -1;
+    if (fileXioRead(fd, idx, sizeof(idx)) != (int)sizeof(idx))
+        return -1;
+
+    int isRaw = (idx[0] & 0x80000000u) != 0;
+    u32 blkStart = idx[0] & 0x7FFFFFFFu;
+    u32 blkEnd = idx[1] & 0x7FFFFFFFu;
+    if (blkEnd <= blkStart)
+        return -1;
+
+    s64 rawOff = (s64)blkStart << hdr->align;
+    u32 rawLen = (blkEnd - blkStart) << hdr->align;
+    if (rawLen > 4096)
+        rawLen = 4096;
+
+    if (sbSeekDirect(fd, rawOff) != 0)
+        return -1;
+    if (fileXioRead(fd, zbuf, (int)rawLen) != (int)rawLen)
+        return -1;
+
+    if (isRaw) {
+        memcpy(sec, zbuf, rawLen < 2048 ? rawLen : 2048);
+        if (rawLen < 2048)
+            memset(sec + rawLen, 0, 2048 - rawLen);
+    } else {
+        LZ4_decompress_fast((const char *)zbuf, (char *)sec, 2048);
+    }
+    return 0;
+}
+
+static int sbProbeIsoStartupDirect(const char *isoPath, int isSmb, char *startup, int maxLen)
+{
+    int fd = sbOpenIsoDirect(isoPath, isSmb);
+    if (fd < 0)
+        return -1;
+
+    unsigned char *sec = (unsigned char *)malloc(2048);
+    unsigned char *zbuf = (unsigned char *)malloc(4096);
+    if (!sec || !zbuf) {
+        free(sec);
+        free(zbuf);
+        fileXioClose(fd);
+        return -1;
+    }
+
+    /* Auto-detect LZ4-compressed .ZSO vs raw .ISO */
+    ZISO_header zhdr;
+    int isZso = 0;
+    memset(&zhdr, 0, sizeof(zhdr));
+    if (fileXioRead(fd, &zhdr, sizeof(zhdr)) == (int)sizeof(zhdr) && zhdr.magic == ZSO_MAGIC)
+        isZso = 1;
+
+    int ret = -1;
+    /* Read Primary Volume Descriptor at sector 16 */
+    if (sbReadSectorDirect(fd, isZso, &zhdr, 16, sec, zbuf) == 0 &&
+        sec[0] == 1 && memcmp(sec + 1, "CD001", 5) == 0) {
+        u32 rootLBA = (u32)sec[0x9C + 2] | ((u32)sec[0x9C + 3] << 8) |
+                      ((u32)sec[0x9C + 4] << 16) | ((u32)sec[0x9C + 5] << 24);
+        u32 rootLen = (u32)sec[0x9C + 10] | ((u32)sec[0x9C + 11] << 8) |
+                      ((u32)sec[0x9C + 12] << 16) | ((u32)sec[0x9C + 13] << 24);
+        if (rootLen > 16384)
+            rootLen = 16384;
+        u32 numSectors = (rootLen + 2047) / 2048;
+        u32 sysLBA = 0, sysSize = 0;
+
+        for (u32 s = 0; s < numSectors && !sysLBA; s++) {
+            if (sbReadSectorDirect(fd, isZso, &zhdr, rootLBA + s, sec, zbuf) != 0)
+                break;
+            int pos = 0;
+            while (pos < 2048) {
+                int recLen = sec[pos];
+                if (recLen == 0)
+                    break;
+                if (pos + recLen > 2048 || recLen < 34)
+                    break;
+                int nameLen = sec[pos + 32];
+                if (nameLen >= 10 && pos + 33 + nameLen <= 2048 &&
+                    strncasecmp((const char *)(sec + pos + 33), "SYSTEM.CNF", 10) == 0) {
+                    sysLBA = (u32)sec[pos + 2] | ((u32)sec[pos + 3] << 8) |
+                             ((u32)sec[pos + 4] << 16) | ((u32)sec[pos + 5] << 24);
+                    sysSize = (u32)sec[pos + 10] | ((u32)sec[pos + 11] << 8) |
+                              ((u32)sec[pos + 12] << 16) | ((u32)sec[pos + 13] << 24);
+                    break;
+                }
+                pos += recLen;
+            }
+        }
+
+        if (sysLBA > 0 && sysSize > 0) {
+            if (sysSize > 1023)
+                sysSize = 1023;
+            if (sbReadSectorDirect(fd, isZso, &zhdr, sysLBA, sec, zbuf) == 0) {
+                sec[sysSize] = '\0';
+                ret = sbParseBoot2Buffer((const char *)sec, (int)sysSize, startup, maxLen);
+            }
+        }
+    }
+
+    free(sec);
+    free(zbuf);
+    fileXioClose(fd);
+    return ret;
 }
 
 static int GetStartupExecName(const char *path, char *filename, int maxlength)
@@ -133,51 +329,92 @@ static int GetStartupExecName(const char *path, char *filename, int maxlength)
 
 static void freeISOGameListCache(struct game_cache_list *cache);
 
+static void sbBuildSmbFallbackCachePath(const char *path, char *out, size_t outSz)
+{
+    size_t len = path ? strlen(path) : 0;
+    int isCd = (len >= 2 && (strcasecmp(path + len - 2, "CD") == 0));
+    snprintf(out, outSz, "mc0:/OPL/%s", isCd ? "smb_cd.bin" : "smb_dvd.bin");
+}
+
+static int sbReadCacheRaw(const char *filename, int useFileXio, struct game_cache_list *cache)
+{
+    base_game_info_t *games;
+    int size = -1, count = 0;
+
+    if (useFileXio) {
+        int fd = fileXioOpen(filename, O_RDONLY, 0);
+        if (fd < 0)
+            return ENOENT;
+        size = fileXioLseek(fd, 0, SEEK_END);
+        fileXioLseek(fd, 0, SEEK_SET);
+        count = (size > 0 && (size % (int)sizeof(base_game_info_t)) == 0) ? (size / (int)sizeof(base_game_info_t)) : 0;
+        if (count <= 0) {
+            fileXioClose(fd);
+            return -1;
+        }
+        games = memalign(64, (size_t)count * sizeof(base_game_info_t));
+        if (!games) {
+            fileXioClose(fd);
+            return ENOMEM;
+        }
+        int got = fileXioRead(fd, games, size);
+        fileXioClose(fd);
+        if (got != size) {
+            free(games);
+            return EIO;
+        }
+        cache->count = count;
+        cache->games = games;
+        return 0;
+    }
+
+    FILE *file = fopen(filename, "rb");
+    if (file == NULL)
+        return ENOENT;
+
+    fseek(file, 0, SEEK_END);
+    size = ftell(file);
+    rewind(file);
+
+    count = size / sizeof(base_game_info_t);
+    if (count > 0 && size % sizeof(base_game_info_t) == 0) {
+        games = memalign(64, count * sizeof(base_game_info_t));
+        if (games != NULL) {
+            if (fread(games, sizeof(base_game_info_t), count, file) == count) {
+                LOG("loadISOGameListCache: %d games loaded.\n", count);
+                cache->count = count;
+                cache->games = games;
+                fclose(file);
+                return 0;
+            }
+            free(games);
+            fclose(file);
+            return EIO;
+        }
+        fclose(file);
+        return ENOMEM;
+    }
+    fclose(file);
+    return -1;
+}
+
 static int loadISOGameListCache(const char *path, struct game_cache_list *cache)
 {
     char filename[256];
-    FILE *file;
-    base_game_info_t *games;
-    int result, size, count;
+    int isSmb = (strncmp(path, "smb", 3) == 0);
+    char sep = isSmb ? '\\' : '/';
 
     freeISOGameListCache(cache);
 
-    char sep = (strncmp(path, "smb", 3) == 0) ? '\\' : '/';
-    sprintf(filename, "%s%cgames.bin", path, sep);
-    file = fopen(filename, "rb");
-    if (file != NULL) {
-        fseek(file, 0, SEEK_END);
-        size = ftell(file);
-        rewind(file);
-
-        count = size / sizeof(base_game_info_t);
-        if (count > 0 && size % sizeof(base_game_info_t) == 0) {
-            games = memalign(64, count * sizeof(base_game_info_t));
-            if (games != NULL) {
-                if (fread(games, sizeof(base_game_info_t), count, file) == count) {
-                    LOG("loadISOGameListCache: %d games loaded.\n", count);
-                    cache->count = count;
-                    cache->games = games;
-                    result = 0;
-                } else {
-                    LOG("loadISOGameListCache: I/O error.\n");
-                    free(games);
-                    result = EIO;
-                }
-            } else {
-                LOG("loadISOGameListCache: failed to allocate memory.\n");
-                result = ENOMEM;
-            }
-        } else {
-            result = -1; // Empty file (should not happen)
-        }
-
-        fclose(file);
-    } else {
-        result = ENOENT;
+    snprintf(filename, sizeof(filename), "%s%cgames.bin", path, sep);
+    int res = sbReadCacheRaw(filename, isSmb, cache);
+    if (res != 0 && isSmb) {
+        /* Fallback local cache on MC1 when SMB share is read-only */
+        char mcCache[64];
+        sbBuildSmbFallbackCachePath(path, mcCache, sizeof(mcCache));
+        res = sbReadCacheRaw(mcCache, 0, cache);
     }
-
-    return result;
+    return res;
 }
 
 static void freeISOGameListCache(struct game_cache_list *cache)
@@ -235,8 +472,9 @@ static int updateISOGameList(const char *path, const struct game_cache_list *cac
     LOG("updateISOGameList: caching new game list.\n");
 
     result = 0;
-    char sep = (strncmp(path, "smb", 3) == 0) ? '\\' : '/';
-    sprintf(filename, "%s%cgames.bin", path, sep);
+    int isSmb = (strncmp(path, "smb", 3) == 0);
+    char sep = isSmb ? '\\' : '/';
+    snprintf(filename, sizeof(filename), "%s%cgames.bin", path, sep);
     if ((head != NULL) && (count > 0)) {
         list = (base_game_info_t *)memalign(64, sizeof(base_game_info_t) * count);
 
@@ -248,23 +486,57 @@ static int updateISOGameList(const char *path, const struct game_cache_list *cac
                 memcpy(&list[i], &game->gameinfo, sizeof(base_game_info_t));
             }
 
-            file = fopen(filename, "wb");
-            if (file != NULL) {
-                result = fwrite(list, sizeof(base_game_info_t), count, file) == count ? 0 : EIO;
+            if (isSmb) {
+                int totalBytes = (int)(sizeof(base_game_info_t) * (size_t)count);
+                int fd = fileXioOpen(filename, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    int wrote = fileXioWrite(fd, list, totalBytes);
+                    fileXioClose(fd);
+                    result = (wrote == totalBytes) ? 0 : EIO;
+                    if (result != 0)
+                        fileXioRemove(filename);
+                } else {
+                    result = EIO;
+                }
+                if (result != 0) {
+                    /* SMB share is read-only -> persist lightweight cache in mc0:/OPL/ for instant next boot! */
+                    char mcCache[64];
+                    sbBuildSmbFallbackCachePath(path, mcCache, sizeof(mcCache));
+                    mkdir("mc0:/OPL", 0777);
+                    file = fopen(mcCache, "wb");
+                    if (file != NULL) {
+                        result = fwrite(list, sizeof(base_game_info_t), count, file) == count ? 0 : EIO;
+                        fclose(file);
+                        if (result != 0)
+                            remove(mcCache);
+                    }
+                }
+            } else {
+                file = fopen(filename, "wb");
+                if (file != NULL) {
+                    result = fwrite(list, sizeof(base_game_info_t), count, file) == count ? 0 : EIO;
 
-                fclose(file);
+                    fclose(file);
 
-                if (result != 0)
-                    remove(filename);
-            } else
-                result = EIO;
+                    if (result != 0)
+                        remove(filename);
+                } else
+                    result = EIO;
+            }
 
             free(list);
         } else
             result = ENOMEM;
     } else {
         // Last game deleted.
-        remove(filename);
+        if (isSmb) {
+            fileXioRemove(filename);
+            char mcCache[64];
+            sbBuildSmbFallbackCachePath(path, mcCache, sizeof(mcCache));
+            remove(mcCache);
+        } else {
+            remove(filename);
+        }
     }
 
     return result;
@@ -442,24 +714,41 @@ static int scanForISO(char *path, char type, struct game_list_t **glist)
             // use cached entry
             memcpy(game, &cachedGInfo, sizeof(base_game_info_t));
         } else {
-            // need to mount and read SYSTEM.CNF
+            // Read SYSTEM.CNF: on SMB, probe ISO9660 directly via fileXioOpen for BOTH .ISO and .ZSO
+            // (faster & immune to isofs.irx SMB mount issues), then fall back to fileXioMount("iso:")
             char startup[GAME_STARTUP_MAX];
-            int MountFD = fileXioMount("iso:", fullpath, FIO_MT_RDONLY);
-            if (MountFD < 0 && isSmb) {
-                /* Retry with alternate smb0:\ vs smb0: prefix in case server/smbman expects it */
-                char altFull[256];
-                const char *colon = strchr(fullpath, ':');
-                if (colon) {
-                    if (colon[1] == '\\')
-                        snprintf(altFull, sizeof(altFull), "%.*s%s", (int)(colon - fullpath + 1), fullpath, colon + 2);
-                    else
-                        snprintf(altFull, sizeof(altFull), "%.*s\\%s", (int)(colon - fullpath + 1), fullpath, colon + 1);
-                    MountFD = fileXioMount("iso:", altFull, FIO_MT_RDONLY);
-                }
+            int gotStartup = 0;
+
+            if (isSmb) {
+                if (sbProbeIsoStartupDirect(fullpath, 1, startup, GAME_STARTUP_MAX - 1) == 0)
+                    gotStartup = 1;
             }
 
-            if (MountFD < 0 || GetStartupExecName("iso:/SYSTEM.CNF;1", startup, GAME_STARTUP_MAX - 1) != 0) {
+            if (!gotStartup) {
+                int MountFD = fileXioMount("iso:", fullpath, FIO_MT_RDONLY);
+                if (MountFD < 0 && isSmb) {
+                    char altFull[256];
+                    const char *colon = strchr(fullpath, ':');
+                    if (colon) {
+                        if (colon[1] == '\\')
+                            snprintf(altFull, sizeof(altFull), "%.*s%s", (int)(colon - fullpath + 1), fullpath, colon + 2);
+                        else
+                            snprintf(altFull, sizeof(altFull), "%.*s\\%s", (int)(colon - fullpath + 1), fullpath, colon + 1);
+                        MountFD = fileXioMount("iso:", altFull, FIO_MT_RDONLY);
+                    }
+                }
+
+                if (MountFD >= 0 && GetStartupExecName("iso:/SYSTEM.CNF;1", startup, GAME_STARTUP_MAX - 1) == 0)
+                    gotStartup = 1;
                 fileXioUmount("iso:");
+            }
+
+            if (!gotStartup && !isSmb) {
+                if (sbProbeIsoStartupDirect(fullpath, 0, startup, GAME_STARTUP_MAX - 1) == 0)
+                    gotStartup = 1;
+            }
+
+            if (!gotStartup) {
                 *glist = next->next;
                 free(next);
                 free(fn);
@@ -471,8 +760,6 @@ static int scanForISO(char *path, char type, struct game_list_t **glist)
             game->name[NameLen] = '\0';
             strncpy(game->extension, &fn->name[NameLen], sizeof(game->extension) - 1);
             game->extension[sizeof(game->extension) - 1] = '\0';
-
-            fileXioUmount("iso:");
         }
 
         game->parts = 1;

@@ -26,6 +26,8 @@ int ethGetDHCPStatus(void);
 void ethForceReconnect(void);
 int ethHasPendingReconnect(void);
 void ethRequestRefresh(void);
+void ethTickKeepalive(void);
+int ethReinitSmbForEmber(void);
 item_list_t *ethGetObject(int initOnly);
 
 #endif

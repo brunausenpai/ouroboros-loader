@@ -52,7 +52,7 @@ typedef struct
     struct _sio2_dma_arg out_dma;
 } sio2_transfer_data_t;
 
-typedef void (*Sio2McProc)(sio2_transfer_data_t *arg);
+typedef int (*Sio2McProc)(sio2_transfer_data_t *arg);
 
 void *GetExportTable(char *libname, int version);
 u32 GetExportTableSize(void *table);

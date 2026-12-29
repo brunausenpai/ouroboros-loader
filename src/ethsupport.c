@@ -15,6 +15,7 @@
 
 #define NEWLIB_PORT_AWARE
 #include <fileXio_rpc.h> // fileXioDevctl(ethBase, SMB_***)
+#include <unistd.h>
 
 #include "include/nbns.h"
 #include "httpclient.h"
@@ -484,6 +485,21 @@ void ethRequestRefresh(void)
     ethULSizePrev = -2;
     ethModifiedCDPrev = 0;
     ethModifiedDVDPrev = 0;
+    /* Invalidate cached SMB game lists on explicit user refresh (SELECT) */
+    remove("mc0:/OPL/smb_dvd.bin");
+    remove("mc0:/OPL/smb_cd.bin");
+    if (smbModulesLoaded && gNetworkStartup == 0) {
+        char cpath[192];
+        if (gETHPrefix[0]) {
+            snprintf(cpath, sizeof(cpath), "smb0:\\%s\\DVD\\games.bin", gETHPrefix);
+            fileXioRemove(cpath);
+            snprintf(cpath, sizeof(cpath), "smb0:\\%s\\CD\\games.bin", gETHPrefix);
+            fileXioRemove(cpath);
+        } else {
+            fileXioRemove("smb0:\\DVD\\games.bin");
+            fileXioRemove("smb0:\\CD\\games.bin");
+        }
+    }
 }
 
 void ethInit(item_list_t *itemList)
@@ -1018,4 +1034,113 @@ int ethGetDHCPStatus(void)
     }
 
     return result;
+}
+
+/* Re-initializes minimal ETH + SMB stack after a clean IOP reboot for launching Ember over SMB.
+ * Uses usleep() instead of rmGetHsync() because rmEnd() has already torn down gsKit (vmode == -1). */
+int ethReinitSmbForEmber(void)
+{
+    ethModulesLoaded = 0;
+    smbModulesLoaded = 0;
+    ethReconnectPending = 0;
+    ethBase = "smb0:";
+    gNetworkStartup = ERROR_ETH_NOT_STARTED;
+
+    sysInitDev9();
+
+    if (sysLoadModuleBuffer(&netman_irx, size_netman_irx, 0, NULL) < 0)
+        return -1;
+    NetManInit();
+
+    sysLoadModuleBuffer(&smsutils_irx, size_smsutils_irx, 0, NULL);
+    if (sysLoadModuleBuffer(&smap_irx, size_smap_irx, 0, NULL) < 0)
+        return -1;
+
+    ethApplyNetIFConfig();
+
+    if (sysLoadModuleBuffer(&ps2ip_irx, size_ps2ip_irx, 0, NULL) < 0)
+        return -1;
+    sysLoadModuleBuffer(&ps2ips_irx, size_ps2ips_irx, 0, NULL);
+    ps2ip_init();
+    ethModulesLoaded = 1;
+
+    /* Wait for Ethernet link UP (up to 15s) without touching rmGetHsync() */
+    int linkUp = 0;
+    for (int i = 0; i < 150; i++) {
+        if (ethGetNetIFLinkStatus()) {
+            linkUp = 1;
+            break;
+        }
+        usleep(100000);
+    }
+    if (!linkUp)
+        return -1;
+
+    ethApplyNetIFConfig();
+    for (int i = 0; i < 100 && !ethGetNetIFLinkStatus(); i++)
+        usleep(100000);
+
+    ethApplyIPConfig();
+
+    /* Wait for DHCP lease if DHCP is enabled (up to 15s) */
+    if (ps2_ip_use_dhcp) {
+        int dhcpOk = 0;
+        for (int i = 0; i < 150; i++) {
+            if (ethGetDHCPStatus() > 0) {
+                dhcpOk = 1;
+                break;
+            }
+            usleep(100000);
+        }
+        if (!dhcpOk)
+            return -1;
+    }
+
+    if (sysLoadModuleBuffer(&smbman_irx, size_smbman_irx, 0, NULL) < 0)
+        return -1;
+    /* Only load NBNS if NetBIOS hostname resolution is actually used (saves IOP RAM for usb_pademu + ember_spu) */
+    if (gPCShareAddressIsNetBIOS) {
+        sysLoadModuleBuffer(&nbns_irx, size_nbns_irx, 0, NULL);
+        nbnsInit();
+    }
+    smbModulesLoaded = 1;
+
+    ethSMBConnect();
+    return (gNetworkStartup == 0) ? 0 : -1;
+}
+
+static unsigned char ethKeepalivePending = 0;
+
+static void ethKeepaliveAction(void)
+{
+    ethKeepalivePending = 0;
+    if (!smbModulesLoaded || !ethBase || gNetworkStartup != 0 || !gPCShareName[0])
+        return;
+
+    smbEcho_in_t echo;
+    memset(&echo, 0, sizeof(echo));
+    strcpy(echo.echo, "OPL_KEEPALIVE");
+    echo.len = (int)strlen(echo.echo);
+
+    if (fileXioDevctl(ethBase, SMB_DEVCTL_ECHO, (void *)&echo, sizeof(echo), NULL, 0) < 0) {
+        /* Server/router dropped idle SMB TCP session -> silently reconnect! */
+        ethSMBDisconnect();
+        ethSMBConnect();
+    }
+}
+
+void ethTickKeepalive(void)
+{
+    static int frameTick = 0;
+    if (!smbModulesLoaded || gNetworkStartup != 0 || !gPCShareName[0]) {
+        frameTick = 0;
+        return;
+    }
+    if (++frameTick >= 1500) { /* ~25 seconds at 60 FPS */
+        frameTick = 0;
+        if (!ethKeepalivePending && !ioHasPendingRequests()) {
+            ethKeepalivePending = 1;
+            ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ethKeepaliveAction);
+        }
+    }
 }

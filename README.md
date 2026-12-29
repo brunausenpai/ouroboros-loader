@@ -5,7 +5,7 @@
 <h1 align="center">OUROBOROS LOADER</h1>
 
 <p align="center">
-  <strong>A next-generation 60 FPS OLED launcher for PlayStation 2 — featuring 1:1 3D PS2 Keep-Cases & PS1 Jewel Cases, native multi-page PDF manuals, built-in English & Brazilian Portuguese, live UI accent colors, and expanded USB controller support.</strong>
+  <strong>A next-generation 60 FPS OLED launcher for PlayStation 2 — featuring 1:1 3D PS2 Keep-Cases & PS1 Jewel Cases, native PS1 Ember & POPS support, multi-page PDF manuals, interactive CRT screen calibration, built-in MC1 updater, English & Brazilian Portuguese, live UI accent colors, and expanded USB controller support.</strong>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.1-E02A36?style=for-the-badge" alt="Version 1.1" />
+  <img src="https://img.shields.io/badge/version-1.2-E02A36?style=for-the-badge" alt="Version 1.2" />
   <img src="https://img.shields.io/badge/platform-PlayStation%202-003791?style=for-the-badge" alt="PlayStation 2" />
   <img src="https://img.shields.io/badge/framerate-60%20FPS-107C10?style=for-the-badge" alt="60 FPS" />
   <img src="https://img.shields.io/badge/license-AFL--3.0-555555?style=for-the-badge" alt="License AFL-3.0" />
@@ -32,23 +32,37 @@
 
 ---
 
-## What's New in v1.1
+## What's New in v1.2
 
-### New Features & Visual Upgrades
-- **1:1 3D Original PS1 Jewel Case & Square Home Covers:** PS1 (POPS) titles now display true square `1:1` covers & thumbnails in the library and open in an authentic **1:1 3D PS1 Jewel Case** — complete with translucent crystal-acrylic outer walls, dual-sided spine art visible through clear acrylic, embossed matte-charcoal `PLAYSTATION` left hinge bar, crystal divider rib, single-hinge clear front door with 4 retainer tabs, molded black CD tray, and a 12-tooth starburst center spindle.
-- **Native PS1 POPS Support (USB / HDD / SMB):** Dedicated `PS1` device tab with automatic `.VCD` Game ID probing & caching (`pops_ids.cfg`) across USB, HDD, and SMB, plus boot safety protection when `POPSTARTER.ELF` is missing locally.
-- **Built-in Brazilian Portuguese (`Português (Brasil)`):** Full native PT-BR translation compiled directly inside the ELF (no external `.lng` file required), selectable directly in `Display Settings → Language`.
-- **Favorites System, Filter (`L2`) & `LAST PLAYED` Badge:** Mark favorites with `L3` (automatically pinned to the top), filter the library to **Favorites Only** with `L2` (gold `★ FAV` top-bar pill), jump letters with `L1/R1`, search by title with `R3`, and see a live `LAST PLAYED` pill on your most recent game.
-- **Step-by-Step SMB Diagnostics & Reconnect:** Live `SMB` / `SMB OFF` and `USB PAD` top-bar status pills, dedicated **Reconnect SMB** action in Network Settings (and `SELECT` on an empty SMB tab), plus a visual 5-step connection pipeline (`Link > IP/DHCP > SMB > Login > Share`) with translated error reasons.
-- **1-Click Auto VMC (8 MB) & `.cht` Cheat Counter:** Create and bind an 8 MB per-game VMC to Slot 1 in one click, and view the live count of active cheats and code lines found in `CHT/{GAME_ID}.cht`.
-- **Automatic `bgm.ogg` Discovery & Persistent PDF Bookmarks:** Drop `bgm.ogg` on USB/MC/SMB for plug-and-play background music, and resume PDF manuals right where you left off (`pdf_bookmarks.cfg`).
+### Native PS1 Ember Integration (USB / HDD / MX4SIO / SMB)
+- **Launch PS1 Ember Games Directly from the PS1 Tab:** Automatic scanning of `EMBER/games/<GameFolder>` (`.cue`/`.bin`) across USB/BDM, HDD, and SMB alongside classic POPS `.VCD` titles, with automatic PS1 Game ID detection & caching (`ember_ids.cfg`) so square 1:1 covers, metadata, manuals, and the **1:1 3D PS1 Jewel Case** work seamlessly. *(Place official unmodified `ember.elf` + `LICENSE.txt` from [Gageformer/Ember](https://github.com/Gageformer/Ember) and your own PS1 `bios.bin` in `EMBER/`.)*
+- **Native + USB/BT Controller Support Inside Ember (USB & SMB):** Clean IOP boot pipeline (`LoadELFFromFileWithPartitionNoReset` + `smsutils` + `usbd` + `usb_pademu`/`bt_pademu`) and fixed `rom0:SIO2MAN` entry `#25` return/passthrough handling so **both native PS2 DualShock 2 controllers and USB XInput/PS4/PS5 controllers** work together inside Ember alongside physical PS2/PS1 Memory Cards (`memory card: ps2` / `ps1`).
+- **On-Console Ember Settings UI (Global & Per-Game):** Configure all 11 Ember `settings.txt` options (`240p/480i/480p`, `timing`, `memory card`, `controller`, `shading`, `dither`, `deinterlace`, `deflicker`, `menu`, `exit path`, `debug`) directly in **Menu → System → Ember Settings (PS1)** (including a 1-click **CRT 240p + PS2 MC** preset on `△`), or override settings per game via `△` on any Ember PS1 title.
+- **Multi-Disc Picker (`Discs.txt`) & Cheats Manager (`Cheats.txt`):** Multi-disc PS1 games automatically present a clean Disc 1 / 2 / 3 selector before launch, and `Cheats.txt` entries can be toggled ON/OFF (`*`) right from the controller.
 
-### Real-Hardware Performance & Bug Fixes
-- **Fixed SMB Connection & Game Listing on Real PS2 Hardware:** Fixed DHCP lease validation, full SMB disconnect/reconnect cycle (`CLOSESHARE` + `LOGOFF`), direct `fileXioDopen`/`fileXioDread` SMB directory scanning with native `\` paths, closing directory handles before ISO mounting, and immediate game-list refresh upon connecting or pressing `SELECT`.
-- **Much Faster Media Loading & Locked 60 FPS Navigation:** Background I/O worker now runs below the 60 FPS UI thread (`priority 33 < 31`) to prevent frame drops; `_BG.jpg` and large `_COV.jpg` use hardware-fast libjpeg IDCT downscaling (4× faster decode & 4× less RAM/VRAM); zero-copy PNG decode; strict priority waterfall (`Cover → BG → Logo → delayed Thumbnails`); single-pass opaque backdrop shading and cached `GS_ATEST` state.
-- **Fixed PDF Manual Freeze & Decode Errors:** Removed main-thread blocking prefetch, restored a clean single `512 KB` CT16 texture buffer with Bayer 2×2 dithering and fast 64 KB index scanning.
-- **Fixed 3D Case Background Switching & Visual Quality:** Backgrounds and covers now stay live when switching games with `↑/↓` inside the 3D Case screen, transient OOM no longer permanently disables artwork, bilinear 2×2 resampling sharpens 3D textures, and diagonal cover glare was removed for clean artwork presentation.
-- **Fixed Dialogs & Memory Leaks:** Restored the Interface Color Picker & Network Config dialogs (resolved enum ID collision), and fixed `bgmLoad()` memory/file-handle leaks on missing `.ogg` files.
+### Built-In Updater, CRT Calibration & Library Upgrades
+- **Built-In `mc0:/BOOT/BOOT.ELF` Updater (SMB & USB):** Update Ouroboros on Memory Card 1 directly from **Menu → System → Update BOOT.ELF (MC1)** — searches your SMB share first (no USB swapping needed!) and USB second, validates the full ELF in EE RAM, writes with a live progress bar, verifies byte-for-byte, and reboots straight into the new version.
+- **Interactive CRT Screen Calibration (X / Y / Overscan):** Press `□` (`CRT Adjust`) in **Menu → Interface** to align all 4 screen borders live on your CRT TV (`D-Pad` X/Y, `L1/R1` Overscan, `△` Reset, Confirm to save).
+- **Play-Count Stats & Quick Sort (`L2`):** Automatically tracks plays per game (`play_stats.cfg`, shown as a `Played Nx` badge on the Info screen) and lets `L2` cycle **`All Games (A–Z)` → `Most Played (TOP)` → `Favorites Only (FAV)`**.
+- **CRT & OLED Anti-Burn-In Dimmer + System Status Strip:** Smooth screen dimming after 3 minutes of inactivity to protect CRT phosphors and OLED panels, plus live **MC1 free space** and **Ember status** badges in **Menu → System**.
+
+### SMB, PDF, APPS & Real-Hardware Speedups
+- **SMB `.ZSO` + `.ISO` Support, Persistent Cache & Idle Keepalive:** Direct `fileXioOpen` + LZ4 `.ZSO` & `.ISO` probing on SMB, `fileXio` game list caching (`games.bin`) with automatic read-only fallback to `mc0:/OPL/smb_dvd.bin` (invalidated cleanly on `SELECT`), and a 25-second `SMB_DEVCTL_ECHO` keepalive with silent auto-reconnect to stop idle router/Windows disconnects.
+- **SMB PDF Manuals & 3D Case Art Fix:** Replaced `fopen()` in `keepcase_pdf.c` and `keepcase_box3d.c` with direct `fileXio` / 32 KB chunked reads and fixed `smb0:\ART\` path resolution so back covers (`_COV2`), spines (`_LAB`), disc art (`_ICO`), and multi-page PDF manuals load smoothly over SMB as well.
+- **Even Faster Artwork & APPS USB Launch Fix:** Added streaming 2× PNG downscaling for oversized `_COV.png` / `_BG.png` and tighter `_COV.jpg` IDCT targets (`<= 256×360`), and fixed APPS/POPS USB launches freezing during device teardown.
+
+---
+
+<details>
+<summary><strong>Previous Release Highlights (v1.1)</strong></summary>
+
+- **1:1 3D Original PS1 Jewel Case & Square Home Covers**
+- **Native PS1 POPS Support (USB / HDD / SMB)**
+- **Built-in Brazilian Portuguese (`Português (Brasil)`)**
+- **Favorites System (`L3`), A–Z Jump (`L1/R1`), Search (`R3`) & `LAST PLAYED` Badge**
+- **Step-by-Step SMB Diagnostics, 1-Click Auto VMC (8 MB), `.cht` Counter, Auto `bgm.ogg` & Persistent PDF Bookmarks**
+
+</details>
 
 ---
 
@@ -99,7 +113,8 @@
 <USB (exFAT/FAT32) / SMB / HDD Root>/
 ├── DVD/                   # PS2 DVD games (.iso / .zso)
 ├── CD/                    # PS2 CD games (.iso / .zso)
-├── POPS/                  # PS1 games (.VCD) & POPSTARTER.ELF (copy ELF to mc0:/POPS/ or mass0:/POPS/ for SMB)
+├── EMBER/                 # Native PS1 Ember emulator (ember.elf, LICENSE.txt, bios.bin, settings.txt, games/<Game>/)
+├── POPS/                  # Classic PS1 POPS games (.VCD) & POPSTARTER.ELF
 ├── APPS/                  # Homebrew .ELF applications
 ├── VMC/                   # Virtual Memory Cards (.bin)
 ├── CHT/                   # PS2RD cheat files ({GAME_ID}.cht)
@@ -122,7 +137,7 @@
 
 | Screen | Controls |
 | :--- | :--- |
-| **Library** | `D-Pad / Left Stick` Browse · `×` Open 3D Case · `□` Game Info · `△` Game Options · `L1 / R1` A–Z Jump · `L2` Favorites Only · `L3` Toggle Favorite · `R3` Search · `START` Menu · `SELECT` Refresh / Reconnect SMB |
+| **Library** | `D-Pad / Left Stick` Browse · `×` Open 3D Case · `□` Game Info · `△` Game Options (incl. Ember per-game & Cheats) · `L1 / R1` A–Z Jump · `L2` Cycle Sort (`A–Z / Most Played / Favorites`) · `L3` Toggle Favorite · `R3` Search · `START` Menu · `SELECT` Refresh / Reconnect SMB |
 | **3D Case** | `Left / Right Analog` 360° Rotate · `L1 / R1` Snap 90° · `L2 / R2` Zoom · `D-Pad Left/Right` Select Action · `D-Pad Up/Down` Switch Game · `×` Confirm · `□` Auto-Spin · `△` Reset Angle · `○` Back |
 | **PDF Manual** | `L1 / R1` Previous / Next Page · `D-Pad Up/Down` ±5 Pages · `L2 / R2` Zoom In / Out · `D-Pad / Analog` Pan when zoomed · `△` Cover · `□` Reset 100% · `○` Close |
 | **Game Info** | `□` Fullscreen Screenshot Zoom · `△` Toggle Favorite · `↑ / ↓` Switch Game · `×` Launch · `○` Back |
@@ -139,7 +154,7 @@ docker run --rm -v "$(pwd):/work" -w /work ps2dev/ps2dev:latest sh -c '
   set -e
   export PATH=$PS2DEV/bin:$PS2DEV/ee/bin:$PS2DEV/iop/bin:$PATH
   apk add --no-cache make bash
-  make ULTIMATE2C=1 LOCALVERSION=Ouroboros-1.1 EE_OBJS_DIR=obj.ultimate2c/ EE_ASM_DIR=asm.ultimate2c/ OPNPS2LD.ELF
+  make ULTIMATE2C=1 PADEMU=1 LOCALVERSION=Ouroboros-1.2 EE_OBJS_DIR=obj.ultimate2c/ EE_ASM_DIR=asm.ultimate2c/ OPNPS2LD.ELF
 '
 ```
 
@@ -152,6 +167,7 @@ The resulting executable `OPNPS2LD.ELF` can be copied directly to your PlayStati
 Ouroboros Loader stands on the shoulders of amazing open-source projects and communities:
 
 - **[Open PS2 Loader (OPL)](https://github.com/ps2homebrew/Open-PS2-Loader)** (`ps2homebrew`) — Core PS2 game loader architecture, BDM/USB/SMB/HDD drivers, PADEMU, VMC, GSM, and foundational UI/IOP infrastructure.
+- **[Ember](https://github.com/Gageformer/Ember)** (`Gageformer`) — Native PlayStation 1 emulator for PlayStation 2 integrated as a first-class backend (not bundled; download the official unmodified `ember.elf` + `LICENSE.txt` separately).
 - **[PS2SDK](https://github.com/ps2dev/ps2sdk) & [gsKit](https://github.com/ps2dev/gsKit)** (`ps2dev`) — PlayStation 2 Emotion Engine & IOP toolchain, USB stack, and Graphics Synthesizer rendering library.
 - **[Ouroboros Manager](https://github.com/brunausenpai/ouroboros-manager)** (`brunausenpai`) — Official companion desktop tool for managing PS2 drives, scraping artwork, metadata, and converting PDF manuals for Ouroboros Loader.
 - **Third-Party Libraries:** `libpng`, `libjpeg`, `zlib`, `libvorbis`, and `FreeType` for native on-console artwork, audio, and PDF rendering.

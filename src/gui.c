@@ -184,11 +184,11 @@ void guiShowAbout()
     const char *l = lngGetValue();
     int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
 
-    snprintf(titleStr, sizeof(titleStr), "Ouroboros Loader v1.0.3");
+    snprintf(titleStr, sizeof(titleStr), "Ouroboros Loader v1.2");
     snprintf(subtitleStr, sizeof(subtitleStr), "%s",
-             pt ? "Launcher OLED 60 FPS para PlayStation 2 — Caixas 3D, Manuais PDF e PS1 POPS"
-                : "60 FPS OLED Launcher for PlayStation 2 — 3D Keep-Cases, PDF Manuals & PS1 POPS");
-    snprintf(buildDetails, sizeof(buildDetails), "BDM/exFAT · SMB · HDD · PS1 POPS · 3D · PDF · GSM %s%s",
+             pt ? "Launcher OLED 60 FPS para PS2 — Caixas 3D, Manuais PDF e PS1 Ember / POPS"
+                : "60 FPS OLED Launcher for PS2 — 3D Keep-Cases, PDF Manuals & PS1 Ember / POPS");
+    snprintf(buildDetails, sizeof(buildDetails), "BDM/exFAT · SMB · HDD · PS1 Ember & POPS · 3D · PDF · CRT · GSM %s%s",
              GSM_VERSION,
 #ifdef PADEMU
              " · PADEMU/XInput"
@@ -202,8 +202,8 @@ void guiShowAbout()
              (cdir && *cdir) ? cdir : "mc?:OPL",
              gWideScreen ? "16:9 Widescreen" : (pt ? "4:3 Padrão" : "4:3 Standard"));
     snprintf(companionInfo, sizeof(companionInfo), "%s",
-             pt ? "Use o Ouroboros Manager para capas, mídias e manuais PDF"
-                : "Use Ouroboros Manager for full media, covers & PDF manuals");
+             pt ? "Ouroboros Manager (mídias/PDF) · PS1 Ember (Gageformer) · Open PS2 Loader"
+                : "Ouroboros Manager (media/PDF) · PS1 Ember (Gageformer) · Open PS2 Loader");
 
     diaSetLabel(diaAbout, ABOUT_TITLE, titleStr);
     diaSetLabel(diaAbout, ABOUT_SUBTITLE, subtitleStr);
@@ -1262,6 +1262,19 @@ static void guiDrawOverlays()
         }
     }
 
+    // CRT & OLED Anti-Burn-In Screen Dimmer after 3 minutes of inactivity (~10800 frames @ 60fps)
+    {
+        static int dimAlpha = 0;
+        if (guiInactiveFrames > 10800) {
+            if (dimAlpha < 96) dimAlpha += 2;
+        } else if (dimAlpha > 0) {
+            dimAlpha -= 12;
+            if (dimAlpha < 0) dimAlpha = 0;
+        }
+        if (dimAlpha > 0)
+            rmDrawRect(0, 0, 640, 480, GS_SETREG_RGBA(0, 0, 0, dimAlpha));
+    }
+
     // BLURT output
     // if (gEnableDebug)
     //     fntRenderString(gTheme->fonts[0], 0, screenHeight - 24, ALIGN_NONE, 0, 0, blurttext, GS_SETREG_RGBA(255, 255, 0, 128));
@@ -1366,6 +1379,9 @@ void guiMainLoop(void)
 
     while (!gTerminate) {
         guiStartFrame();
+
+        // Keep SMB session alive against Windows/router idle disconnects
+        ethTickKeepalive();
 
         // Read the pad states to prepare for input processing in the screen handler
         guiReadPads();

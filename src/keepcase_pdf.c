@@ -8,11 +8,55 @@
 #include <malloc.h>
 #include <setjmp.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <jpeglib.h>
 #include <zlib.h>
+#define NEWLIB_PORT_AWARE
+#include <fileXio_rpc.h>
 
 #define KC_PDF_TEX_W 512
 #define KC_PDF_TEX_H 512
+
+static int kcPdfIsSmb(const char *path)
+{
+    return (path && strncmp(path, "smb", 3) == 0);
+}
+
+static int kcPdfFdOpen(const char *path, int isSmb)
+{
+    if (isSmb) {
+        int fd = fileXioOpen(path, O_RDONLY, 0);
+        if (fd < 0) {
+            const char *colon = strchr(path, ':');
+            if (colon && colon[1] != '\\' && colon[1] != '/') {
+                char alt[256];
+                snprintf(alt, sizeof(alt), "%.*s\\%s", (int)(colon - path + 1), path, colon + 1);
+                fd = fileXioOpen(alt, O_RDONLY, 0);
+            }
+        }
+        return fd;
+    }
+    return open(path, O_RDONLY, 0);
+}
+
+static long kcPdfFdSeek(int fd, long off, int whence, int isSmb)
+{
+    return isSmb ? (long)fileXioLseek(fd, (int)off, whence) : (long)lseek(fd, off, whence);
+}
+
+static int kcPdfFdRead(int fd, void *buf, int len, int isSmb)
+{
+    return isSmb ? fileXioRead(fd, buf, len) : (int)read(fd, buf, (size_t)len);
+}
+
+static void kcPdfFdClose(int fd, int isSmb)
+{
+    if (fd >= 0) {
+        if (isSmb) fileXioClose(fd);
+        else close(fd);
+    }
+}
 
 static int pdfIsPt(void)
 {
@@ -66,16 +110,16 @@ static int hasSubstr(const char *buf, int len, const char *needle)
     return 0;
 }
 
-static long findEndstreamFd(int fd, long startOffset, long maxScan)
+static long findEndstreamFd(int fd, long startOffset, long maxScan, int isSmb)
 {
-    if (lseek(fd, startOffset, SEEK_SET) < 0)
+    if (kcPdfFdSeek(fd, startOffset, SEEK_SET, isSmb) < 0)
         return -1;
     unsigned char buf[8192];
     long scanned = 0;
     const char *tag = "endstream";
     int match = 0;
     while (scanned < maxScan) {
-        int n = read(fd, buf, sizeof(buf));
+        int n = kcPdfFdRead(fd, buf, sizeof(buf), isSmb);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         for (int i = 0; i < n; i++) {
@@ -105,7 +149,8 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
         return 0;
     }
 
-    int fd = open(path, O_RDONLY, 0);
+    int isSmb = kcPdfIsSmb(path);
+    int fd = kcPdfFdOpen(path, isSmb);
     if (fd < 0) {
         snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
                  pt ? "Falha ao abrir _MANUAL.pdf" : "Failed to open _MANUAL.pdf");
@@ -118,7 +163,7 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
     const int OVERLAP = 640;
     unsigned char *buf = (unsigned char *)malloc(CHUNK + OVERLAP + 1);
     if (!buf) {
-        close(fd);
+        kcPdfFdClose(fd, isSmb);
         snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
                  pt ? "Memória insuficiente para abrir o PDF" : "Insufficient memory for PDF");
         return 0;
@@ -129,7 +174,7 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
     while (pdf->pageCount < KC_PDF_MAX_PAGES) {
         int nread = 0;
         while (nread < CHUNK) {
-            int r = read(fd, buf + carry + nread, CHUNK - nread);
+            int r = kcPdfFdRead(fd, buf + carry + nread, CHUNK - nread, isSmb);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             nread += r;
@@ -186,9 +231,9 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
                 if (declaredLen > 32 && declaredLen < 4 * 1024 * 1024) {
                     sLen = (unsigned int)declaredLen;
                 } else {
-                    long curPos = lseek(fd, 0, SEEK_CUR);
-                    long endPos = findEndstreamFd(fd, streamAbs, 2 * 1024 * 1024);
-                    lseek(fd, curPos, SEEK_SET);
+                    long curPos = kcPdfFdSeek(fd, 0, SEEK_CUR, isSmb);
+                    long endPos = findEndstreamFd(fd, streamAbs, 2 * 1024 * 1024, isSmb);
+                    kcPdfFdSeek(fd, curPos, SEEK_SET, isSmb);
                     if (endPos > streamAbs)
                         sLen = (unsigned int)(endPos - streamAbs);
                 }
@@ -215,7 +260,7 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
     }
 
     free(buf);
-    close(fd);
+    kcPdfFdClose(fd, isSmb);
 
     if (pdf->pageCount == 0) {
         snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
@@ -364,9 +409,10 @@ int kcPdfLoadPage(KcPdfManual *pdf, int pageIdx)
 
     int pt = pdfIsPt();
     const KcPdfPageInfo *pg = &pdf->pages[pageIdx];
+    int isSmb = kcPdfIsSmb(pdf->path);
 
-    FILE *f = fopen(pdf->path, "rb");
-    if (!f) {
+    int fd = kcPdfFdOpen(pdf->path, isSmb);
+    if (fd < 0) {
         snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
                  pt ? "Falha ao ler página do PDF" : "Failed to read PDF page");
         return 0;
@@ -374,21 +420,34 @@ int kcPdfLoadPage(KcPdfManual *pdf, int pageIdx)
 
     unsigned char *streamBuf = (unsigned char *)malloc(pg->streamLen);
     if (!streamBuf) {
-        fclose(f);
+        kcPdfFdClose(fd, isSmb);
         snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
                  pt ? "Memória insuficiente para página" : "Insufficient memory for page");
         return 0;
     }
 
-    if (fseek(f, pg->streamOffset, SEEK_SET) != 0 ||
-        fread(streamBuf, 1, pg->streamLen, f) != pg->streamLen) {
+    int readOk = 1;
+    if (kcPdfFdSeek(fd, pg->streamOffset, SEEK_SET, isSmb) < 0) {
+        readOk = 0;
+    } else {
+        unsigned int gotTotal = 0;
+        while (gotTotal < pg->streamLen) {
+            int want = (int)(pg->streamLen - gotTotal);
+            if (want > 32768) want = 32768;
+            int got = kcPdfFdRead(fd, streamBuf + gotTotal, want, isSmb);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) { readOk = 0; break; }
+            gotTotal += (unsigned int)got;
+        }
+    }
+    kcPdfFdClose(fd, isSmb);
+
+    if (!readOk) {
         free(streamBuf);
-        fclose(f);
         snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
                  pt ? "Erro de leitura na página" : "Page read error");
         return 0;
     }
-    fclose(f);
 
     /* Single clean reusable 512x512 CT16 buffer (512 KB total) — avoids 1.5 MB RAM pressure & pointer swaps */
     u16 *pixels = (u16 *)pdf->pageTex.Mem;

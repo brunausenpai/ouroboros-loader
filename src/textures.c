@@ -300,6 +300,59 @@ static void texReadMemFunction(png_structp pngPtr, png_bytep data, png_size_t le
     *PngBufferPtr = (u8 *)(*PngBufferPtr) + length;
 }
 
+static int texReadDownscale2x(GSTEXTURE *texture, png_structp pngPtr, int srcW, int srcH, int mode)
+{
+    int dstW = srcW >> 1;
+    int dstH = srcH >> 1;
+    if (dstW <= 0 || dstH <= 0)
+        return -1;
+    texture->Width = dstW;
+    texture->Height = dstH;
+
+    size_t size = gsKit_texture_size_ee(dstW, dstH, texture->PSM);
+    texture->Mem = memalign(128, size);
+    if (!texture->Mem)
+        return -1;
+
+    int bpp = (mode == 32) ? 4 : 3;
+    u8 *rowBuf = (u8 *)malloc((size_t)srcW * (size_t)bpp);
+    if (!rowBuf) {
+        free(texture->Mem);
+        texture->Mem = NULL;
+        return -1;
+    }
+
+    u8 *dst = (u8 *)texture->Mem;
+    for (int y = 0; y < srcH; y++) {
+        png_read_row(pngPtr, rowBuf, NULL);
+        if ((y & 1) == 0 && (y >> 1) < dstH) {
+            u8 *out = dst + (size_t)(y >> 1) * (size_t)dstW * (size_t)bpp;
+            if (bpp == 4) {
+                for (int x = 0; x < dstW; x++) {
+                    const u8 *s = rowBuf + (size_t)(x << 1) * 4;
+                    out[0] = s[0];
+                    out[1] = s[1];
+                    out[2] = s[2];
+                    out[3] = (u8)(s[3] >> 1);
+                    out += 4;
+                }
+            } else {
+                for (int x = 0; x < dstW; x++) {
+                    const u8 *s = rowBuf + (size_t)(x << 1) * 3;
+                    out[0] = s[0];
+                    out[1] = s[1];
+                    out[2] = s[2];
+                    out += 3;
+                }
+            }
+        }
+    }
+
+    free(rowBuf);
+    png_read_end(pngPtr, NULL);
+    return 0;
+}
+
 static int texReadDirect(GSTEXTURE *texture, png_structp pngPtr, png_infop infoPtr, int mode)
 {
     int w = texture->Width, h = texture->Height;
@@ -505,15 +558,31 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId)
             return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_DEPTH);
     }
 
-    if (texSizeValidate(texture->Width, texture->Height, texture->PSM) < 0) {
-        texFree(texture);
+    int isCovArt = (filePath && (strstr(filePath, "_COV.") != NULL || strstr(filePath, "_ICO.") != NULL));
+    int isBgArt  = (filePath && strstr(filePath, "_BG.") != NULL);
+    int wantDown2x = (interlaceType == PNG_INTERLACE_NONE && (readMode == 24 || readMode == 32) &&
+                      ((isBgArt && (texture->Width > 400 || texture->Height > 300)) ||
+                       (isCovArt && (texture->Width > 280 || texture->Height > 380))));
 
-        return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_DIMENSION);
-    }
+    if (wantDown2x) {
+        if (texSizeValidate(texture->Width >> 1, texture->Height >> 1, texture->PSM) < 0) {
+            texFree(texture);
+            return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_DIMENSION);
+        }
+        if (texReadDownscale2x(texture, pngPtr, texture->Width, texture->Height, readMode) < 0) {
+            texFree(texture);
+            return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_NO_MEM);
+        }
+    } else {
+        if (texSizeValidate(texture->Width, texture->Height, texture->PSM) < 0) {
+            texFree(texture);
+            return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_DIMENSION);
+        }
 
-    if (texReadDirect(texture, pngPtr, infoPtr, readMode) < 0) {
-        texFree(texture);
-        return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_NO_MEM);
+        if (texReadDirect(texture, pngPtr, infoPtr, readMode) < 0) {
+            texFree(texture);
+            return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_NO_MEM);
+        }
     }
 
     readStage = 6;
@@ -604,6 +673,7 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
      * - _BG.jpg is darkened behind the UI with bilinear filtering -> target <= 320x240 (4x faster decode, 4x less RAM/VRAM!)
      * - _COV.jpg / others -> target <= 320x480 so oversized HD covers decode 4x faster on 294MHz EE! */
     int isBg = (filePath && strstr(filePath, "_BG.") != NULL);
+    int isCov = (filePath && (strstr(filePath, "_COV.") != NULL || strstr(filePath, "_ICO.") != NULL));
     cinfo.scale_num = 1;
     cinfo.scale_denom = 1;
     if (isBg) {
@@ -612,6 +682,11 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
         else if (cinfo.image_width > 640 || cinfo.image_height > 480)
             cinfo.scale_denom = 4;
         else if (cinfo.image_width > 320 || cinfo.image_height > 240)
+            cinfo.scale_denom = 2;
+    } else if (isCov) {
+        if (cinfo.image_width > 720 || cinfo.image_height > 960)
+            cinfo.scale_denom = 4;
+        else if (cinfo.image_width > 260 || cinfo.image_height > 360)
             cinfo.scale_denom = 2;
     } else {
         if (cinfo.image_width > 1024 || cinfo.image_height > 1024)

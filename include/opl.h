@@ -68,6 +68,7 @@ int oplScanApps(int (*callback)(const char *path, config_set_t *appConfig, void 
 int oplShouldAppsUpdate(void);
 int oplShouldPopsUpdate(void);
 int oplScanPopsDevices(void (*callback)(const char *prefix, const char *sep, int ioMode, void *arg), void *arg);
+int oplGetBdmDeviceType(int ioMode);
 config_set_t *oplGetLegacyAppsConfig(void);
 config_set_t *oplGetLegacyAppsInfo(char *name);
 

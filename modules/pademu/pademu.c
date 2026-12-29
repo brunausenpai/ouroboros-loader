@@ -84,16 +84,16 @@ static u8 mtap_port = 0;
 int install_sio2hook();
 
 int hookRegisterLibraryEntires(iop_library_t *lib);
-void hookSio2man25(sio2_transfer_data_t *sd);
-void hookSio2man51(sio2_transfer_data_t *sd);
+int hookSio2man25(sio2_transfer_data_t *sd);
+int hookSio2man51(sio2_transfer_data_t *sd);
 void InstallSio2manHook(void *exp, int ver);
 
-void pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc);
+int pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc);
 void pademu_setup(u8 ports, u8 vib);
-void pademu(sio2_transfer_data_t *td);
+int pademu(sio2_transfer_data_t *td);
 void pademu_cmd(int port, u8 *in, u8 *out, u8 out_size);
 
-void pademu_mtap(sio2_transfer_data_t *td);
+int pademu_mtap(sio2_transfer_data_t *td);
 
 extern struct irx_export_table _exp_pademu;
 
@@ -184,13 +184,20 @@ int install_sio2hook()
     /* hooking LOADCORE's RegisterLibraryEntires routine */
     pRegisterLibraryEntires = (PtrRegisterLibraryEntires)HookExportEntry(exp, 6, hookRegisterLibraryEntires);
 
-    /* searching for a SIO2MAN export table */
+    /* searching for a SIO2MAN export table (XSIO2MAN/freesio2 or rom0:SIO2MAN) */
     exp = GetExportTable("sio2man", 0x201);
     if (exp != NULL) {
         /* hooking SIO2MAN's routines */
         InstallSio2manHook(exp, 1);
     } else {
-        DPRINTF("SIO2MAN exports not found.\n");
+        exp = GetExportTable("sio2man", 0x101);
+        if (exp == NULL)
+            exp = GetExportTable("sio2man", 0x102);
+        if (exp != NULL) {
+            InstallSio2manHook(exp, 0);
+        } else {
+            DPRINTF("SIO2MAN exports not found.\n");
+        }
     }
 
     return 1;
@@ -198,10 +205,18 @@ int install_sio2hook()
 
 void InstallSio2manHook(void *exp, int ver)
 {
-    /* hooking SIO2MAN entry #25 (used by MCMAN and old PADMAN) */
-    pSio2man25 = HookExportEntry(exp, 25, hookSio2man25);
-    /* hooking SIO2MAN entry #51 (used by MC2_* modules and PADMAN) */
-    pSio2man51 = HookExportEntry(exp, 49 + (ver * 2), hookSio2man51);
+    void *orig25;
+    void *orig51;
+
+    /* hooking SIO2MAN entry #25 (used by MCMAN and old PADMAN / Ember) */
+    orig25 = HookExportEntry(exp, 25, hookSio2man25);
+    if (orig25 != NULL && orig25 != (void *)hookSio2man25)
+        pSio2man25 = (Sio2McProc)orig25;
+
+    /* hooking SIO2MAN entry #51 (used by MC2_* modules, MX4SIO and XPADMAN) */
+    orig51 = HookExportEntry(exp, 49 + (ver * 2), hookSio2man51);
+    if (orig51 != NULL && orig51 != (void *)hookSio2man51)
+        pSio2man51 = (Sio2McProc)orig51;
 }
 
 /* Hook for the LOADCORE's RegisterLibraryEntires call */
@@ -226,55 +241,65 @@ int hookRegisterLibraryEntires(iop_library_t *lib)
     return pRegisterLibraryEntires(lib);
 }
 
-/* Hook for SIO2MAN entry #25 */
-void hookSio2man25(sio2_transfer_data_t *sd)
+/* Hook for SIO2MAN entry #25 (rom0:SIO2MAN sio2_transfer MUST return int: 1=OK, 0=fail!) */
+int hookSio2man25(sio2_transfer_data_t *sd)
 {
-    pademu_hookSio2man(sd, pSio2man25);
+    return pademu_hookSio2man(sd, pSio2man25);
 }
 
 /* Hook for SIO2MAN entry #51 */
-void hookSio2man51(sio2_transfer_data_t *sd)
+int hookSio2man51(sio2_transfer_data_t *sd)
 {
-    pademu_hookSio2man(sd, pSio2man51);
+    return pademu_hookSio2man(sd, pSio2man51);
 }
 
-static void pademuTransfer(sio2_transfer_data_t *td,Sio2McProc proc)
+static int pademuTransfer(sio2_transfer_data_t *td, Sio2McProc proc)
 {
 #ifdef USB
-    if(proc!=pademu && proc!=pademu_mtap){
-        usbPlayerNativeTransfer(td,native_pad_map,proc);
-        return;
+    if (proc != pademu && proc != pademu_mtap) {
+        return usbPlayerNativeTransfer(td, native_pad_map, proc);
     }
 #endif
-    proc(td);
+    return proc(td);
 }
 
-void pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
+int pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
 {
     register u32 ctrl, port1, port2;
+
+    if (td == NULL)
+        return sio2proc ? sio2proc(td) : 0;
 
     ctrl = td->regdata[0];
     port1 = td->regdata[0] & 0x03;
     port2 = td->regdata[1] & 0x03;
 
-    if ((ctrl & 0xF0) == 0x40) {
+    if ((ctrl & 0xF0) == 0x40 && td->in != NULL && td->in_size > 0) {
         if (td->port_ctrl2[port1] == 0x00030064 && td->in[0] == 0x21 && mtap_enabled) {
             sio2proc = pademu_mtap;
         } else if (td->in[0] == 0x01) {
+#ifdef USB
+            u8 emu0 = pad[0].enabled && (PAD_GET_STATUS(0) & PAD_STATE_RUNNING);
+            u8 emu1 = pad[1].enabled && (PAD_GET_STATUS(1) & PAD_STATE_RUNNING);
+#else
+            u8 emu0 = pad[0].enabled;
+            u8 emu1 = pad[1].enabled;
+#endif
             if (port2 == 1) { // 2 sio cmds
                 if (mtap_inited) {
-                    if (pad[0].enabled) {
+                    if (emu0) {
                         td->in[0] = 0x00;
-                        pademuTransfer(td,sio2proc);
+                        if (sio2proc != NULL)
+                            pademuTransfer(td, sio2proc);
                         sio2proc = pademu;
                     }
                 } else {
-                    if (pad[0].enabled && pad[1].enabled) { // emulating 2 pads
+                    if (emu0 && emu1) { // emulating 2 pads
                         sio2proc = pademu;
-                    } else if (pad[0].enabled || pad[1].enabled) { // only one
-                        if (pad[0].enabled) {
+                    } else if (emu0 || emu1) { // only one USB pad active; other port passes through to native pad
+                        if (emu0) {
                             ctrl = 0;
-                        } else if (pad[1].enabled) {
+                        } else {
                             for (ctrl = 5; ctrl < td->in_size - 3; ctrl++) {
                                 if (td->in[ctrl] == 0x01 && (td->in[ctrl + 1] & 0xF0) == 0x40 && td->in[ctrl + 2] == 0x00) {
                                     if (ctrl != 5 && ctrl != 9 && ctrl != 21)
@@ -284,11 +309,12 @@ void pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
                                 }
                             }
                             if (ctrl + 3 == td->in_size) {
-                                return;
+                                return 1;
                             }
                         }
                         td->in[ctrl] = 0x00;
-                        pademuTransfer(td,sio2proc);
+                        if (sio2proc != NULL)
+                            pademuTransfer(td, sio2proc);
                         td->in[ctrl] = 0x01;
                         sio2proc = pademu;
                     }
@@ -299,7 +325,8 @@ void pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
                         sio2proc = pademu;
                     }
                 } else {
-                    if (pad[port1].enabled) { // emulating this port
+                    u8 emuP = (port1 == 0) ? emu0 : ((port1 == 1) ? emu1 : pad[port1].enabled);
+                    if (emuP) { // emulating this port when USB pad is connected; otherwise native pad passes through!
                         sio2proc = pademu;
                     }
                 }
@@ -307,7 +334,10 @@ void pademu_hookSio2man(sio2_transfer_data_t *td, Sio2McProc sio2proc)
         }
     }
 
-    pademuTransfer(td,sio2proc);
+    if (sio2proc == NULL)
+        return 0;
+
+    return pademuTransfer(td, sio2proc);
 }
 
 void pademu_setup(u8 ports, u8 vib)
@@ -343,7 +373,7 @@ u8 pademu_data[6][6] =
         {0x00, 0x00, 0x02, 0x00, 0x01, 0x00},
         {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
 
-void pademu(sio2_transfer_data_t *td)
+int pademu(sio2_transfer_data_t *td)
 {
     int port;
     u8 port1, port2, cmd_size;
@@ -372,7 +402,7 @@ void pademu(sio2_transfer_data_t *td)
 
         if (cmd_size + 3 == td->in_size) {
             DPRINTF("Second cmd not found!\n");
-            return;
+            return 1;
         }
 
         if (mtap_inited) {
@@ -387,12 +417,19 @@ void pademu(sio2_transfer_data_t *td)
                 cmd_size = td->in_size - cmd_size;
             }
         } else {
-            if (pad[0].enabled) {
+#ifdef USB
+            u8 emu0 = pad[0].enabled && (PAD_GET_STATUS(0) & PAD_STATE_RUNNING);
+            u8 emu1 = pad[1].enabled && (PAD_GET_STATUS(1) & PAD_STATE_RUNNING);
+#else
+            u8 emu0 = pad[0].enabled;
+            u8 emu1 = pad[1].enabled;
+#endif
+            if (emu0) {
                 in = td->in;
                 out = td->out;
                 port = 0;
 
-                if (pad[1].enabled) { // emulating ports 0 & 1
+                if (emu1) { // emulating ports 0 & 1
                     pademu_cmd(1, (u8 *)&td->in[cmd_size], (u8 *)&td->out[cmd_size], td->in_size - cmd_size);
                 }
             } else { // emulating only port 1
@@ -414,6 +451,7 @@ void pademu(sio2_transfer_data_t *td)
     }
 
     pademu_cmd(port, in, out, cmd_size);
+    return 1;
 }
 
 void pademu_cmd(int port, u8 *in, u8 *out, u8 out_size)
@@ -550,7 +588,7 @@ static u8 mtap_data[] = {
 
 #define MAX_SLOT 4
 
-void pademu_mtap(sio2_transfer_data_t *td)
+int pademu_mtap(sio2_transfer_data_t *td)
 {
     u8 port1;
 
@@ -560,7 +598,7 @@ void pademu_mtap(sio2_transfer_data_t *td)
     td->stat6c = 0x0001d100;
 
     if (port1 != mtap_port) {
-        return;
+        return 1;
     }
 
     switch (td->in[1]) {
@@ -584,4 +622,5 @@ void pademu_mtap(sio2_transfer_data_t *td)
         case 0x22: // changes slot for mc
             break;
     }
+    return 1;
 }

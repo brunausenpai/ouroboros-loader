@@ -273,6 +273,8 @@ static void itemExecSelect(struct menu_item *curMenu)
     if (support) {
         if (support->enabled) {
             if (curMenu->current) {
+                if (support->itemGetStartup)
+                    modernUIRecordPlay(support->itemGetStartup(support, curMenu->current->item.id));
                 keepcaseBox3DBeginDirectLaunchItem(curMenu);
                 config_set_t *configSet = menuLoadConfig();
                 support->itemLaunch(support, curMenu->current->item.id, configSet);
@@ -622,6 +624,16 @@ int oplScanPopsDevices(void (*callback)(const char *prefix, const char *sep, int
         }
     }
     return count;
+}
+
+int oplGetBdmDeviceType(int ioMode)
+{
+    if (ioMode >= BDM_MODE && ioMode <= BDM_MODE4) {
+        item_list_t *sup = list_support[ioMode].support;
+        if (sup && sup->priv)
+            return ((bdm_device_data_t *)sup->priv)->bdmDeviceType;
+    }
+    return BDM_TYPE_UNKNOWN;
 }
 
 config_set_t *oplGetLegacyAppsConfig(void)
@@ -1698,7 +1710,10 @@ static void moduleCleanup(opl_io_module_t *mod, int exception, int modeSelected)
         return;
 
     // Shutdown if not required anymore.
-    if ((mod->support->mode != modeSelected) && (modeSelected != IO_MODE_SELECTED_ALL)) {
+    // Never shut down sibling BDM slots when booting from BDM (USBMASS_DEVCTL_STOP_ALL stops ALL USB drives!).
+    int keepBdmAlive = (modeSelected >= BDM_MODE && modeSelected <= BDM_MODE4 &&
+                        mod->support->mode >= BDM_MODE && mod->support->mode <= BDM_MODE4);
+    if ((mod->support->mode != modeSelected) && (modeSelected != IO_MODE_SELECTED_ALL) && !keepBdmAlive) {
         if (mod->support->itemShutdown)
             mod->support->itemShutdown(mod->support);
     } else {

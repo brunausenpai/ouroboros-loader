@@ -398,6 +398,7 @@ static void appLaunchItem(item_list_t *itemList, int id, config_set_t *configSet
     if (fd >= 0) {
         int mode, argc = 0;
         char partition[128];
+        char argv1Copy[APP_ARGV1_MAX + 1] = "";
         char *argv[1];
         close(fd);
 
@@ -411,8 +412,10 @@ static void appLaunchItem(item_list_t *itemList, int id, config_set_t *configSet
         if (mode == HDD_MODE)
             snprintf(partition, sizeof(partition), "%s:", gOPLPart);
 
-        if (configGetStr(configSet, CONFIG_ITEM_ALTSTARTUP, &argv1) != 0) {
-            argv[0] = (char *)argv1;
+        // Copy argv1 BEFORE deinit() frees configSet (itemConfig), and ignore empty strings!
+        if (configGetStr(configSet, CONFIG_ITEM_ALTSTARTUP, &argv1) != 0 && argv1 && argv1[0] != '\0') {
+            snprintf(argv1Copy, sizeof(argv1Copy), "%s", argv1);
+            argv[0] = argv1Copy;
             argc = 1;
         }
 
