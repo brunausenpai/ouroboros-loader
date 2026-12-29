@@ -327,27 +327,70 @@ static void bgmIoThread(void *arg)
 
 static int bgmLoad(void)
 {
-    FILE *bgmFile;
+    FILE *bgmFile = NULL;
     char bgmPath[256];
 
+    if (vorbisFile) {
+        free(vorbisFile);
+        vorbisFile = NULL;
+    }
+
     vorbisFile = malloc(sizeof(OggVorbis_File));
+    if (!vorbisFile)
+        return -ENOMEM;
     memset(vorbisFile, 0, sizeof(OggVorbis_File));
 
     int themeID = thmGetGuiValue();
     if (themeID != 0) {
         char *thmPath = thmGetFilePath(themeID);
         snprintf(bgmPath, sizeof(bgmPath), "%ssound/bgm.ogg", thmPath);
-    } else
-        snprintf(bgmPath, sizeof(bgmPath), gDefaultBGMPath);
+        bgmFile = fopen(bgmPath, "rb");
+    } else if (gDefaultBGMPath[0] != '\0') {
+        snprintf(bgmPath, sizeof(bgmPath), "%s", gDefaultBGMPath);
+        bgmFile = fopen(bgmPath, "rb");
+    }
 
-    bgmFile = fopen(bgmPath, "rb");
+    /* Automatic bgm.ogg discovery when no custom path is set (or not found) */
     if (bgmFile == NULL) {
-        LOG("BGM: Failed to open Ogg file %s\n", bgmPath);
+        static const char *autoPaths[] = {
+            "mass0:/bgm.ogg",
+            "mass0:/THM/bgm.ogg",
+            "mass0:/OPL/bgm.ogg",
+            "mc0:/OPL/bgm.ogg",
+            "mc1:/OPL/bgm.ogg",
+            NULL
+        };
+        for (int i = 0; autoPaths[i] != NULL && bgmFile == NULL; i++) {
+            bgmFile = fopen(autoPaths[i], "rb");
+            if (bgmFile)
+                snprintf(bgmPath, sizeof(bgmPath), "%s", autoPaths[i]);
+        }
+        if (bgmFile == NULL && gNetworkStartup == 0) {
+            static const char *smbPaths[] = {
+                "smb0:bgm.ogg",
+                "smb0:THM\\bgm.ogg",
+                NULL
+            };
+            for (int i = 0; smbPaths[i] != NULL && bgmFile == NULL; i++) {
+                bgmFile = fopen(smbPaths[i], "rb");
+                if (bgmFile)
+                    snprintf(bgmPath, sizeof(bgmPath), "%s", smbPaths[i]);
+            }
+        }
+    }
+
+    if (bgmFile == NULL) {
+        LOG("BGM: Failed to open Ogg file %s\n", gDefaultBGMPath);
+        free(vorbisFile);
+        vorbisFile = NULL;
         return -ENOENT;
     }
 
     if (ov_open_callbacks(bgmFile, vorbisFile, NULL, 0, OV_CALLBACKS_DEFAULT) < 0) {
         LOG("BGM: Input does not appear to be an Ogg bitstream.\n");
+        fclose(bgmFile);
+        free(vorbisFile);
+        vorbisFile = NULL;
         return -ENOENT;
     }
 

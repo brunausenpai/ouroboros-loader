@@ -89,6 +89,16 @@ const u64 gColFocus = GS_SETREG_RGBA(0xFF, 0xFF, 0xFF, 0x50);  // Alpha 0x50 -> 
 const u64 gDefaultCol = GS_SETREG_RGBA(0x80, 0x80, 0x80, 0x80); // Special color for texture multiplication
 const u64 gDefaultAlpha = GS_SETREG_ALPHA(0, 1, 0, 1, 0);
 
+static int lastAtest = -1;
+
+static inline void rmSetAtest(int on)
+{
+    if (lastAtest != on) {
+        gsKit_set_test(gsGlobal, on ? GS_ATEST_ON : GS_ATEST_OFF);
+        lastAtest = on;
+    }
+}
+
 void rmInvalidateTexture(GSTEXTURE *txt)
 {
     if (lastBoundTex == txt) lastBoundTex = NULL;
@@ -108,6 +118,7 @@ void rmStartFrame(void)
 
     order = 0;
     lastBoundTex = NULL;
+    lastAtest = -1;
 }
 
 void rmEndFrame(void)
@@ -327,12 +338,14 @@ static void rmSetupQuad(GSTEXTURE *txt, int x, int y, short aligned, int w, int 
 
 void rmDrawQuad(rm_quad_t *q)
 {
-    if ((q->txt->PSM == GS_PSM_CT32) || (q->txt->Clut && q->txt->ClutPSM == GS_PSM_CT32)) {
+    int texAlpha = (q->txt->PSM == GS_PSM_CT32) || (q->txt->Clut && q->txt->ClutPSM == GS_PSM_CT32);
+    int colAlpha = (((q->color >> 24) & 0xFF) < 0x80);
+    if (texAlpha || colAlpha) {
         gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
-        gsKit_set_test(gsGlobal, GS_ATEST_ON);
+        rmSetAtest(texAlpha);
     } else {
         gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
-        gsKit_set_test(gsGlobal, GS_ATEST_OFF);
+        rmSetAtest(0);
     }
 
     if (lastBoundTex != q->txt) {
@@ -365,7 +378,7 @@ void rmDrawRotatedPixmap(GSTEXTURE *txt,int x,int y,int w,int h,float angle,u64 
     }
     int alpha=txt->PSM==GS_PSM_CT32 || (txt->Clut && txt->ClutPSM==GS_PSM_CT32);
     gsGlobal->PrimAlphaEnable=alpha?GS_SETTING_ON:GS_SETTING_OFF;
-    gsKit_set_test(gsGlobal,alpha?GS_ATEST_ON:GS_ATEST_OFF);
+    rmSetAtest(alpha);
     gsKit_TexManager_bind(gsGlobal,txt);
     lastBoundTex = txt;
     gsKit_prim_quad_texture(gsGlobal,txt,
@@ -463,10 +476,10 @@ void rmDrawTexQuad3D(GSTEXTURE *txt, float u0, float v0, float u1, float v1,
     int colAlpha = (((color >> 24) & 0xFF) < 0x80);
     if (texAlpha || colAlpha) {
         gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
-        gsKit_set_test(gsGlobal, texAlpha ? GS_ATEST_ON : GS_ATEST_OFF);
+        rmSetAtest(texAlpha);
     } else {
         gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
-        gsKit_set_test(gsGlobal, GS_ATEST_OFF);
+        rmSetAtest(0);
     }
 
     if (lastBoundTex != txt) {
@@ -495,7 +508,7 @@ void rmDrawTexQuad3DOpaque(GSTEXTURE *txt, float u0, float v0, float u1, float v
     float sx3 = X_SCALE(x3) + fRenderXOff, sy3 = Y_SCALE(y3) + fRenderYOff;
 
     gsGlobal->PrimAlphaEnable = GS_SETTING_OFF;
-    gsKit_set_test(gsGlobal, GS_ATEST_OFF);
+    rmSetAtest(0);
 
     if (lastBoundTex != txt) {
         gsKit_TexManager_bind(gsGlobal, txt);

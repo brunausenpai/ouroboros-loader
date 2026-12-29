@@ -300,122 +300,67 @@ static void texReadMemFunction(png_structp pngPtr, png_bytep data, png_size_t le
     *PngBufferPtr = (u8 *)(*PngBufferPtr) + length;
 }
 
-static void texReadPixels4(GSTEXTURE *texture, png_bytep *rowPointers, size_t size)
+static int texReadDirect(GSTEXTURE *texture, png_structp pngPtr, png_infop infoPtr, int mode)
 {
-    unsigned char *pixel = (unsigned char *)texture->Mem;
-    png_clut_t *clut = (png_clut_t *)texture->Clut;
-    int i;
-
-    memset(&clut[pngTexture.numPalette], 0, (16 - pngTexture.numPalette) * sizeof(clut[0]));
-
-    for (i = 0; i < pngTexture.numPalette; i++) {
-        clut[i].red = pngTexture.palette[i].red;
-        clut[i].green = pngTexture.palette[i].green;
-        clut[i].blue = pngTexture.palette[i].blue;
-        clut[i].alpha = (i < pngTexture.numTrans) ? (pngTexture.trans[i] >> 1) : 0x80;
-    }
-
-    for (i = 0; i < texture->Height; i++)
-        memcpy(&pixel[i * (texture->Width / 2)], rowPointers[i], texture->Width / 2);
-
-    for (i = 0; i < size; i++)
-        pixel[i] = (pixel[i] << 4) | (pixel[i] >> 4);
-}
-
-static void texReadPixels8(GSTEXTURE *texture, png_bytep *rowPointers, size_t size)
-{
-    unsigned char *pixel = (unsigned char *)texture->Mem;
-    png_clut_t *clut = (png_clut_t *)texture->Clut;
-    int i;
-
-    memset(&clut[pngTexture.numPalette], 0, (256 - pngTexture.numPalette) * sizeof(clut[0]));
-
-    for (i = 0; i < pngTexture.numPalette; i++) {
-        clut[i].red = pngTexture.palette[i].red;
-        clut[i].green = pngTexture.palette[i].green;
-        clut[i].blue = pngTexture.palette[i].blue;
-        clut[i].alpha = (i < pngTexture.numTrans) ? (pngTexture.trans[i] >> 1) : 0x80;
-    }
-
-    for (i = 0; i < pngTexture.numPalette; i++) {
-        if ((i & 0x18) == 8) {
-            png_clut_t tmp = clut[i];
-            clut[i] = clut[i + 8];
-            clut[i + 8] = tmp;
-        }
-    }
-
-    for (i = 0; i < texture->Height; i++)
-        memcpy(&pixel[i * texture->Width], rowPointers[i], texture->Width);
-}
-
-static void texReadPixels24(GSTEXTURE *texture, png_bytep *rowPointers, size_t size)
-{
-    struct pixel3
-    {
-        unsigned char r, g, b;
-    };
-    struct pixel3 *Pixels = (struct pixel3 *)texture->Mem;
-
-    int i, j, k = 0;
-    for (i = 0; i < texture->Height; i++) {
-        for (j = 0; j < texture->Width; j++) {
-            memcpy(&Pixels[k++], &rowPointers[i][4 * j], 3);
-        }
-    }
-}
-
-static void texReadPixels32(GSTEXTURE *texture, png_bytep *rowPointers, size_t size)
-{
-    struct pixel
-    {
-        unsigned char r, g, b, a;
-    };
-    struct pixel *Pixels = (struct pixel *)texture->Mem;
-
-    int i, j, k = 0;
-    for (i = 0; i < texture->Height; i++) {
-        for (j = 0; j < texture->Width; j++) {
-            memcpy(&Pixels[k], &rowPointers[i][4 * j], 3);
-            Pixels[k++].a = rowPointers[i][4 * j + 3] >> 1;
-        }
-    }
-}
-
-static int texReadData(GSTEXTURE *texture, png_structp pngPtr, png_infop infoPtr,
-                        void (*texPngReadPixels)(GSTEXTURE *texture, png_bytep *rowPointers, size_t size))
-{
-    int rowBytes = png_get_rowbytes(pngPtr, infoPtr);
-    size_t size = gsKit_texture_size_ee(texture->Width, texture->Height, texture->PSM);
+    int w = texture->Width, h = texture->Height;
+    size_t size = gsKit_texture_size_ee(w, h, texture->PSM);
     texture->Mem = memalign(128, size);
-
-    // failed allocation
     if (!texture->Mem) {
         LOG("TEXTURES PngReadData: Failed to allocate %d bytes\n", size);
         return -1;
     }
 
-    png_bytep *rowPointers = calloc(texture->Height, sizeof(png_bytep));
-
-    png_bytep allRows = malloc(rowBytes * texture->Height);
-    if (!rowPointers || !allRows) {
-        free(rowPointers);
-        free(allRows);
+    png_bytep *rowPointers = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
+    if (!rowPointers) {
         free(texture->Mem);
         texture->Mem = NULL;
-        LOG("TEXTURES PngReadData: Failed to allocate memory for PNG rows\n");
         return -1;
     }
 
-    for (int row = 0; row < texture->Height; row++)
-        rowPointers[row] = &allRows[row * rowBytes];
+    u8 *mem = (u8 *)texture->Mem;
+    int stride = (mode == 32) ? (w * 4) : (mode == 24) ? (w * 3) : (mode == 8) ? w : ((w + 1) / 2);
+    for (int row = 0; row < h; row++)
+        rowPointers[row] = mem + (size_t)row * (size_t)stride;
 
     png_read_image(pngPtr, rowPointers);
-
-    texPngReadPixels(texture, rowPointers, size);
-
-    free(allRows);
     free(rowPointers);
+
+    if (mode == 32) {
+        /* Convert 8-bit PNG alpha (0..255) to PS2 GS alpha (0..128) in-place */
+        u32 total = (u32)w * (u32)h;
+        u8 *p = mem + 3;
+        while (total--) {
+            *p >>= 1;
+            p += 4;
+        }
+    } else if (mode == 8) {
+        png_clut_t *clut = (png_clut_t *)texture->Clut;
+        memset(&clut[pngTexture.numPalette], 0, (256 - pngTexture.numPalette) * sizeof(clut[0]));
+        for (int i = 0; i < pngTexture.numPalette; i++) {
+            clut[i].red = pngTexture.palette[i].red;
+            clut[i].green = pngTexture.palette[i].green;
+            clut[i].blue = pngTexture.palette[i].blue;
+            clut[i].alpha = (i < pngTexture.numTrans) ? (pngTexture.trans[i] >> 1) : 0x80;
+        }
+        for (int i = 0; i < pngTexture.numPalette; i++) {
+            if ((i & 0x18) == 8) {
+                png_clut_t tmp = clut[i];
+                clut[i] = clut[i + 8];
+                clut[i + 8] = tmp;
+            }
+        }
+    } else if (mode == 4) {
+        png_clut_t *clut = (png_clut_t *)texture->Clut;
+        memset(&clut[pngTexture.numPalette], 0, (16 - pngTexture.numPalette) * sizeof(clut[0]));
+        for (int i = 0; i < pngTexture.numPalette; i++) {
+            clut[i].red = pngTexture.palette[i].red;
+            clut[i].green = pngTexture.palette[i].green;
+            clut[i].blue = pngTexture.palette[i].blue;
+            clut[i].alpha = (i < pngTexture.numTrans) ? (pngTexture.trans[i] >> 1) : 0x80;
+        }
+        for (size_t i = 0; i < size; i++)
+            mem[i] = (u8)((mem[i] << 4) | (mem[i] >> 4));
+    }
 
     png_read_end(pngPtr, NULL);
     return 0;
@@ -448,7 +393,7 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId)
         pFileBuffer = malloc(fileSize);
         if (pFileBuffer == NULL) {
             close(fd);
-            return ERR_BAD_FILE; // There's no out of memory error...
+            return ERR_NO_MEM;
         }
 
         readStage = 4;
@@ -456,7 +401,7 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId)
         int interrupted = 0;
         while (readReceived < fileSize) {
             int amount = fileSize - readReceived;
-            if (amount > 32768) amount = 32768;
+            if (amount > 65536) amount = 65536;
             int got = read(fd, (u8 *)pFileBuffer + readReceived, amount);
             if (got < 0 && errno == EINTR && interrupted++ < 4) continue;
             if (got <= 0) {
@@ -519,20 +464,19 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId)
     if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA)
         png_set_gray_to_rgb(pngPtr);
 
-    png_set_filler(pngPtr, 0xff, PNG_FILLER_AFTER);
     png_set_interlace_handling(pngPtr);
     png_read_update_info(pngPtr, infoPtr);
     bitDepth = png_get_bit_depth(pngPtr, infoPtr);
 
-    void (*texPngReadPixels)(GSTEXTURE * texture, png_bytep * rowPointers, size_t size);
+    int readMode = 0;
     switch (png_get_color_type(pngPtr, infoPtr)) {
         case PNG_COLOR_TYPE_RGB_ALPHA:
             texture->PSM = GS_PSM_CT32;
-            texPngReadPixels = &texReadPixels32;
+            readMode = 32;
             break;
         case PNG_COLOR_TYPE_RGB:
             texture->PSM = GS_PSM_CT24;
-            texPngReadPixels = &texReadPixels24;
+            readMode = 24;
             break;
         case PNG_COLOR_TYPE_PALETTE:
             pngTexture.palette = NULL;
@@ -548,14 +492,12 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId)
                 texture->PSM = GS_PSM_T4;
                 texture->Clut = memalign(128, gsKit_texture_size_ee(8, 2, GS_PSM_CT32));
                 memset(texture->Clut, 0, gsKit_texture_size_ee(8, 2, GS_PSM_CT32));
-
-                texPngReadPixels = &texReadPixels4;
+                readMode = 4;
             } else if (bitDepth == 8) {
                 texture->PSM = GS_PSM_T8;
                 texture->Clut = memalign(128, gsKit_texture_size_ee(16, 16, GS_PSM_CT32));
                 memset(texture->Clut, 0, gsKit_texture_size_ee(16, 16, GS_PSM_CT32));
-
-                texPngReadPixels = &texReadPixels8;
+                readMode = 8;
             } else
                 return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_DEPTH);
             break;
@@ -569,9 +511,9 @@ static int texLoadAll(GSTEXTURE *texture, const char *filePath, int texId)
         return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_DIMENSION);
     }
 
-    if (texReadData(texture, pngPtr, infoPtr, texPngReadPixels) < 0) {
+    if (texReadDirect(texture, pngPtr, infoPtr, readMode) < 0) {
         texFree(texture);
-        return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_BAD_FILE);
+        return texEnd(pngPtr, infoPtr, pFileBuffer, ERR_NO_MEM);
     }
 
     readStage = 6;
@@ -616,7 +558,7 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
     u8 *fileBuf = (u8 *)malloc((size_t)fileSize);
     if (!fileBuf) {
         close(fd);
-        return ERR_BAD_FILE;
+        return ERR_NO_MEM;
     }
 
     readStage = 4;
@@ -624,7 +566,7 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
     int interrupted = 0;
     while (readReceived < fileSize) {
         int amount = fileSize - readReceived;
-        if (amount > 32768) amount = 32768;
+        if (amount > 65536) amount = 65536;
         int got = read(fd, fileBuf + readReceived, amount);
         if (got < 0 && errno == EINTR && interrupted++ < 4) continue;
         if (got <= 0) {
@@ -658,13 +600,25 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
         return ERR_BAD_FILE;
     }
 
-    /* Hardware-fast DCT downscale so large HD JPGs fit safely in PS2 32MB RAM & VRAM */
+    /* Hardware-fast IDCT downscale:
+     * - _BG.jpg is darkened behind the UI with bilinear filtering -> target <= 320x240 (4x faster decode, 4x less RAM/VRAM!)
+     * - _COV.jpg / others -> target <= 320x480 so oversized HD covers decode 4x faster on 294MHz EE! */
+    int isBg = (filePath && strstr(filePath, "_BG.") != NULL);
     cinfo.scale_num = 1;
     cinfo.scale_denom = 1;
-    if (cinfo.image_width > 1280 || cinfo.image_height > 960)
-        cinfo.scale_denom = 4;
-    else if (cinfo.image_width > 640 || cinfo.image_height > 480)
-        cinfo.scale_denom = 2;
+    if (isBg) {
+        if (cinfo.image_width > 1280 || cinfo.image_height > 960)
+            cinfo.scale_denom = 8;
+        else if (cinfo.image_width > 640 || cinfo.image_height > 480)
+            cinfo.scale_denom = 4;
+        else if (cinfo.image_width > 320 || cinfo.image_height > 240)
+            cinfo.scale_denom = 2;
+    } else {
+        if (cinfo.image_width > 1024 || cinfo.image_height > 1024)
+            cinfo.scale_denom = 4;
+        else if (cinfo.image_width > 360 || cinfo.image_height > 480)
+            cinfo.scale_denom = 2;
+    }
 
     cinfo.out_color_space = JCS_RGB;
     cinfo.dct_method = JDCT_IFAST;
@@ -700,7 +654,7 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
         jpeg_finish_decompress(&cinfo);
         jpeg_destroy_decompress(&cinfo);
         free(fileBuf);
-        return ERR_BAD_FILE;
+        return ERR_NO_MEM;
     }
 
     u8 *dst = (u8 *)texture->Mem;
@@ -720,26 +674,35 @@ static int texLoadJpg(GSTEXTURE *texture, const char *filePath)
 
 int texDiscoverLoad(GSTEXTURE *texture, const char *path, int texId)
 {
+    static int preferJpgBg = 1; /* Most _BG art is JPG; auto-adapts on first hit */
+    static int preferJpgOther = 0;
     char filePath[256];
     readStage = 1; readExpected = -1; readReceived = 0;
 
     LOG("texDiscoverLoad(%s)\n", path);
 
-    if (texId != -1)
-        snprintf(filePath, sizeof(filePath), "%s%s.png", path, internalDefault[texId].name);
-    else
-        snprintf(filePath, sizeof(filePath), "%s.png", path);
+    int isBg = (texId == -1 && path && strstr(path, "_BG") != NULL);
+    int tryJpgFirst = (texId == -1) ? (isBg ? preferJpgBg : preferJpgOther) : 0;
 
-    if (texLoad(texture, filePath) >= 0)
-        return 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int doJpg = (pass == 0) ? tryJpgFirst : !tryJpgFirst;
+        const char *ext = doJpg ? "jpg" : "png";
+        if (texId != -1)
+            snprintf(filePath, sizeof(filePath), "%s%s.%s", path, internalDefault[texId].name, ext);
+        else
+            snprintf(filePath, sizeof(filePath), "%s.%s", path, ext);
 
-    if (texId != -1)
-        snprintf(filePath, sizeof(filePath), "%s%s.jpg", path, internalDefault[texId].name);
-    else
-        snprintf(filePath, sizeof(filePath), "%s.jpg", path);
-
-    if (texLoadJpg(texture, filePath) >= 0)
-        return 0;
+        int res = doJpg ? texLoadJpg(texture, filePath) : texLoad(texture, filePath);
+        if (res >= 0) {
+            if (texId == -1) {
+                if (isBg) preferJpgBg = doJpg;
+                else preferJpgOther = doJpg;
+            }
+            return 0;
+        }
+        if (res == ERR_NO_MEM)
+            return ERR_NO_MEM;
+    }
 
     return ERR_BAD_FILE;
 }

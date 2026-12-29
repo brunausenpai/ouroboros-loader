@@ -20,8 +20,12 @@ void ethDeinitModules(void);         // Module-only deinitialization, without th
 int ethLoadInitModules(void);        // Initializes Ethernet and applies configuration.
 void ethDisplayErrorStatus(void);    // Displays the current error status (if any). GUI must be already initialized.
 int ethGetNetConfig(u8 *ip_address, u8 *netmask, u8 *gateway);
+void ethGetCachedIP(u8 *ip_address);
 int ethApplyConfig(void);
 int ethGetDHCPStatus(void);
+void ethForceReconnect(void);
+int ethHasPendingReconnect(void);
+void ethRequestRefresh(void);
 item_list_t *ethGetObject(int initOnly);
 
 #endif

@@ -78,7 +78,7 @@ static void diaDrawBoundingBox(int x, int y, int w, int h, int focus)
 
 int diaShowKeyb(char *text, int maxLen, int hide_text, const char *title)
 {
-    int i, j, len = strlen(text), selkeyb = 0, x, w;
+    int i, j, len = strlen(text), selkeyb = 0, x;
     int selchar = 0, selcommand = -1;
     char c[2] = "\0\0", *mask_buffer;
     static const char keyb0[KEYB_ITEMS] = {
@@ -135,8 +135,11 @@ int diaShowKeyb(char *text, int maxLen, int hide_text, const char *title)
                 c[0] = keyb[i + j * KEYB_WIDTH];
 
                 x = 50 + i * 31;
-                modernUIRow(x-5,166+3*UI_SPACING_H*j,27,26,(i+j*KEYB_WIDTH)==selchar,0);
-                w=fntRenderString(gTheme->fonts[0],x,170+3*UI_SPACING_H*j,ALIGN_NONE,0,0,c,gTheme->uiTextColor)-x;
+                if ((i + j * KEYB_WIDTH) == selchar)
+                    modernUIRow(x - 5, 166 + 3 * UI_SPACING_H * j, 27, 26, 1, 0);
+                else
+                    rmDrawRect(x - 5, 166 + 3 * UI_SPACING_H * j, 27, 26, GS_SETREG_RGBA(19, 21, 26, 128));
+                fntRenderString(gTheme->fonts[0], x, 170 + 3 * UI_SPACING_H * j, ALIGN_NONE, 0, 0, c, gTheme->uiTextColor);
             }
         }
 
@@ -150,7 +153,7 @@ int diaShowKeyb(char *text, int maxLen, int hide_text, const char *title)
             }
 
             x = 477;
-            w=modernUILabel(gTheme->fonts[0],x,170+3*UI_SPACING_H*i,122,commands[i],gTheme->uiTextColor)-x;
+            modernUILabel(gTheme->fonts[0], x, 170 + 3 * UI_SPACING_H * i, 122, commands[i], gTheme->uiTextColor);
         }
 
         guiDrawIconAndText(gSelectButton == KEY_CIRCLE ? CROSS_ICON : CIRCLE_ICON, _STR_CANCEL, gTheme->fonts[0], 480, 448, gTheme->textColor);
@@ -247,6 +250,10 @@ int diaShowKeyb(char *text, int maxLen, int hide_text, const char *title)
                 if (mask_buffer != NULL)
                     mask_buffer[len] = '\0';
             }
+        } else if (getKeyOn(KEY_L1) || getKeyOn(KEY_R1)) {
+            sfxPlay(SFX_CURSOR);
+            selkeyb = (selkeyb + 1) % KEYB_MODE;
+            keyb = (selkeyb == 0) ? keyb0 : keyb1;
         } else if (getKey(KEY_TRIANGLE)) {
             if (len < (maxLen - 1) && selchar > -1) { // SPACE
                 sfxPlay(SFX_CONFIRM);
@@ -403,12 +410,6 @@ static int diaIsControllable(struct UIItem *ui)
 static int diaShouldBreakLine(struct UIItem *ui)
 {
     return (ui->type == UI_SPLITTER || ui->type == UI_OK || ui->type == UI_BREAK);
-}
-
-/// returns true if the given item should be superseded with nextline
-static int diaShouldBreakLineAfter(struct UIItem *ui)
-{
-    return (ui->type == UI_SPLITTER);
 }
 
 static void diaDrawHint(int text_id)

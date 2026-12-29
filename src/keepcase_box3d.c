@@ -10,12 +10,14 @@
 #include "include/keepcase_box3d.h"
 #include "include/keepcase_case_art.h"
 #include "include/keepcase_pdf.h"
+#include "include/popssupport.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
 #include <math.h>
+#include <ctype.h>
 #include <setjmp.h>
 #include <png.h>
 #include <jpeglib.h>
@@ -53,6 +55,7 @@ static menu_list_t *gBoxMenu = NULL;
 static char gGameId[48];
 static char gGameTitle[128];
 static char gPrefix[128];
+static int  gPlatformKind = 0; /* 0 = PS2, 1 = PS1, 2 = APP */
 
 static KcViewMode gMode = KC_MODE_BOX;
 static int gActionIdx = 0; /* 0=Jogar, 1=Abrir, 2=Disco, 3=Manual */
@@ -63,6 +66,17 @@ static float gInsertAnim = 0.0f;
 static float gClock = 0.0f;
 static int gSpineTried = 0;
 static int gBackTried = 0;
+static int gDiscTried = 0;
+static int gManualChecked = 0;
+static int gHasManual = 0;
+static int gPdfLoadingPending = 0;
+
+#define KC_MAX_PDF_BOOKMARKS 16
+static struct {
+    char gameId[48];
+    int page;
+} gPdfBookmarks[KC_MAX_PDF_BOOKMARKS];
+static int gPdfBookmarkNext = 0;
 
 /* Smooth shelf pull-out / put-back animation (0.0 = on Ouroboros shelf, 1.0 = centered 3D inspect) */
 static float gPullAnim = 0.0f;
@@ -85,6 +99,9 @@ static GSTEXTURE *gSharedDisc = NULL;
 static GSTEXTURE gCaseMoldTex;
 static u8 *gCaseMoldIdx = NULL;
 static u32 *gCaseMoldClut = NULL;
+static GSTEXTURE gPs1TrayTex;
+static u8 *gPs1TrayIdx = NULL;
+static u32 *gPs1TrayClut = NULL;
 static GSTEXTURE gBakedDiscTex;
 static int gStaticTexReady = 0;
 static KcPdfManual gPdf;
@@ -104,6 +121,8 @@ static int kcIsPt(void)
     const char *l = lngGetValue();
     return (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
 }
+
+static const u8 *kcSpineGlyph5x7(char ch);
 
 static void initStaticBakedTextures(void)
 {
@@ -173,6 +192,176 @@ static void initStaticBakedTextures(void)
     gBakedDiscTex.Delayed = 1;
     gBakedDiscTex.Mem = (u32 *)ef_disc_rgba;
     rmInvalidateTexture(&gBakedDiscTex);
+
+    /* Procedural 1:1 Authentic PS1 Jewel Case Black Tray (256x256 T8 = 65 KB VRAM):
+     * - Clear crystal-acrylic top/bottom/right outer walls
+     * - Left ribbed dark-charcoal spine bar (~12% width)
+     * - Recessed circular CD well with upper/lower finger cutouts
+     * - Authentic 12-tooth starburst center CD spindle rosette */
+    if (!gPs1TrayIdx || !gPs1TrayClut) {
+        gPs1TrayIdx  = (u8 *)memalign(128, 256 * 256);
+        gPs1TrayClut = (u32 *)memalign(128, 256 * 4);
+        if (gPs1TrayIdx && gPs1TrayClut) {
+            /* 0..199 = cool matte ABS charcoal ramp; 200..255 = crystal clear acrylic ramp */
+            for (int i = 0; i < 200; i++) {
+                u32 v = (u32)((i * 210) / 199);
+                u32 r = v, g = (v * 258) >> 8, b = (v * 268) >> 8;
+                if (g > 255) g = 255;
+                if (b > 255) b = 255;
+                gPs1TrayClut[i] = r | (g << 8) | (b << 16) | (0x80U << 24);
+            }
+            for (int i = 200; i < 256; i++) {
+                int t = i - 200; /* 0..55 */
+                u32 r = (u32)(118 + t * 2);
+                u32 g = (u32)(128 + t * 2);
+                u32 b = (u32)(142 + t * 2);
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (b > 255) b = 255;
+                gPs1TrayClut[i] = r | (g << 8) | (b << 16) | (0x80U << 24);
+            }
+            /* PS2 GS CSM1 CLUT swizzle */
+            for (int i = 0; i < 256; i++) {
+                if ((i & 0x18) == 8) {
+                    u32 tmp = gPs1TrayClut[i];
+                    gPs1TrayClut[i] = gPs1TrayClut[i + 8];
+                    gPs1TrayClut[i + 8] = tmp;
+                }
+            }
+
+            const float wellCx = 143.0f, wellCy = 128.0f, wellR = 104.0f;
+            for (int y = 0; y < 256; y++) {
+                for (int x = 0; x < 256; x++) {
+                    u8 px = 26;
+                    /* 1. Outer crystal-clear polystyrene acrylic wall (top, bottom, right, and thin outer left edge) */
+                    if (y < 7 || y >= 249 || x >= 249 || x < 4) {
+                        int edgeDist = y < 7 ? y : (y >= 249 ? (255 - y) : (x >= 249 ? (255 - x) : x));
+                        px = (edgeDist <= 1) ? 248 : ((edgeDist <= 3) ? 228 : 210);
+                        /* Subtle inner acrylic seam */
+                        if (edgeDist == 6) px = 204;
+                    } else if (x < 35) {
+                        /* 2. Authentic smooth matte-charcoal PS1 left hinge bar (Sketchfab PAL/Original ref!) */
+                        int base = 48;
+                        /* Soft curved cylinder sheen across the matte charcoal plastic bar */
+                        if (x < 9) base = 36 + (x - 4) * 3;
+                        else if (x > 29) base = 54 - (x - 29) * 5;
+                        /* Subtle vertical highlight gradient */
+                        int vGrad = (y < 28) ? 6 : ((y > 228) ? -5 : 0);
+                        /* Crisp crystal acrylic divider seam right next to cover */
+                        if (x == 33) base = 82;
+                        else if (x == 34) base = 18;
+                        int v = base + vGrad;
+                        if (v < 10) v = 10;
+                        if (v > 190) v = 190;
+                        px = (u8)v;
+                    } else if (x < 39) {
+                        /* Deep vertical channel between left bar and CD tray */
+                        px = (x == 35) ? 10 : ((x == 36) ? 14 : 20);
+                    } else {
+                        /* 3. Molded matte-black ABS CD tray with recessed circular well & thumb cutouts */
+                        float dx = (float)x - wellCx;
+                        float dy = (float)y - wellCy;
+                        float r = sqrtf(dx * dx + dy * dy);
+                        /* Subtle upper-left directional lighting across matte tray surface */
+                        int trayBase = 34 - (int)(dx * 0.03f + dy * 0.04f);
+
+                        /* Top & bottom crescent finger-lift cutouts along outer tray lip (like Photos #1 & #3) */
+                        int inFingerCut = ((y < 20 || y >= 236) && x > 110 && x < 178);
+                        if (inFingerCut) {
+                            px = 14;
+                        } else if (r > wellR + 3.0f) {
+                            /* Flat outer corner spandrels of the black tray */
+                            px = (u8)(trayBase + 4);
+                            /* Subtle inner acrylic highlight reflection along top/bottom tray border */
+                            if (y == 7 || y == 248 || x == 248) px = 64;
+                        } else if (r > wellR - 2.0f) {
+                            /* 3D beveled circular rim of the CD well */
+                            float dir = (dx * 0.7f + dy * 0.7f) / (r + 0.001f);
+                            int rim = 30 + (int)(dir * 26.0f);
+                            if (rim < 10) rim = 10;
+                            if (rim > 88) rim = 88;
+                            px = (u8)rim;
+                        } else if (r > 23.0f) {
+                            /* Recessed smooth circular disc bed */
+                            int bed = 24 - (int)(dx * 0.025f + dy * 0.03f);
+                            /* Subtle concentric molded plastic ring inside well */
+                            if (fabsf(r - 36.0f) < 1.3f) bed += 8;
+                            if (bed < 12) bed = 12;
+                            px = (u8)bed;
+                        } else if (r > 20.5f) {
+                            /* Outer collar ring around the 12-tooth starburst rosette */
+                            px = 52;
+                        } else if (r > 7.5f) {
+                            /* 4. Authentic 12-tooth starburst CD spindle rosette (Photos #1, #2, #3!) */
+                            float ang = atan2f(dy, dx);
+                            if (ang < 0.0f) ang += 6.2831853f;
+                            float sector = (ang / 6.2831853f) * 12.0f;
+                            float frac = sector - floorf(sector);
+                            if (frac < 0.44f) {
+                                /* Raised flexible plastic prong tooth */
+                                float edge = (frac < 0.14f) ? 1.0f : ((frac > 0.32f) ? 0.55f : 0.85f);
+                                int tooth = 76 + (int)(edge * 58.0f) + (int)((r - 7.5f) * 1.4f);
+                                if (tooth > 165) tooth = 165;
+                                px = (u8)tooth;
+                            } else {
+                                /* Open dark cutaway slot between prongs */
+                                px = 11;
+                            }
+                        } else if (r > 5.0f) {
+                            /* Bright inner ring around spindle center hole */
+                            px = 148;
+                        } else {
+                            /* Center hollow hole showing clear back / dark center */
+                            px = 18;
+                        }
+                    }
+                    gPs1TrayIdx[y * 256 + x] = px;
+                }
+            }
+
+            /* Embossed vertical "PLAYSTATION" molded relief in the matte-charcoal left hinge bar (Sketchfab ref!) */
+            {
+                const char *emboss = "PLAYSTATION";
+                int curY = 198; /* Reads bottom-to-top just like authentic PlayStation PAL Jewel Case */
+                for (int ci = 0; emboss[ci]; ci++) {
+                    const u8 *gl = kcSpineGlyph5x7(emboss[ci]);
+                    for (int gx = 0; gx < 5; gx++) {
+                        for (int gy = 0; gy < 7; gy++) {
+                            if (gl[gx] & (1 << gy)) {
+                                /* Rotate 90 deg CCW (reads bottom-to-top), 2x scale centered at x=19 */
+                                int px0 = 12 + gy * 2;
+                                int py0 = curY - gx * 2;
+                                for (int dy = 0; dy < 2; dy++) {
+                                    for (int dx = 0; dx < 2; dx++) {
+                                        int ex = px0 + dx, ey = py0 + dy;
+                                        if (ex >= 6 && ex < 31 && ey >= 16 && ey < 240) {
+                                            /* Engraved shadow + subtle catchlight rim */
+                                            gPs1TrayIdx[ey * 256 + ex] = 28;
+                                            if (ex + 1 < 31) gPs1TrayIdx[ey * 256 + (ex + 1)] = 66;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    curY -= 13;
+                }
+            }
+        }
+    }
+    memset(&gPs1TrayTex, 0, sizeof(gPs1TrayTex));
+    if (gPs1TrayIdx && gPs1TrayClut) {
+        gPs1TrayTex.Width = 256;
+        gPs1TrayTex.Height = 256;
+        gPs1TrayTex.PSM = GS_PSM_T8;
+        gPs1TrayTex.ClutPSM = GS_PSM_CT32;
+        gPs1TrayTex.ClutStorageMode = GS_CLUT_STORAGE_CSM1;
+        gPs1TrayTex.Mem = (u32 *)gPs1TrayIdx;
+        gPs1TrayTex.Clut = gPs1TrayClut;
+        gPs1TrayTex.Filter = GS_FILTER_LINEAR;
+        gPs1TrayTex.Delayed = 1;
+        rmInvalidateTexture(&gPs1TrayTex);
+    }
     gStaticTexReady = 1;
 }
 
@@ -195,27 +384,116 @@ static void freeKcTex(KcTex *t)
 
 static int fileExists(const char *p)
 {
-    FILE *f = fopen(p, "rb");
-    if (f) { fclose(f); return 1; }
+    int fd = open(p, O_RDONLY, 0);
+    if (fd >= 0) { close(fd); return 1; }
     return 0;
+}
+
+static const char *kcPathSep(const char *pfx)
+{
+    return (pfx && strncmp(pfx, "smb", 3) == 0) ? "\\" : "/";
+}
+
+static int gPdfBookmarksLoaded = 0;
+
+static void kcBookmarkPath(char *out, size_t outSz)
+{
+    const char *dir = configGetDir();
+    if (!dir || !*dir) dir = "mc0:OPL";
+    size_t len = strlen(dir);
+    const char *sep = (len > 0 && (dir[len - 1] == '/' || dir[len - 1] == '\\' || dir[len - 1] == ':')) ? "" : "/";
+    snprintf(out, outSz, "%s%spdf_bookmarks.cfg", dir, sep);
+}
+
+static void kcLoadBookmarks(void)
+{
+    if (gPdfBookmarksLoaded) return;
+    gPdfBookmarksLoaded = 1;
+    char path[160];
+    kcBookmarkPath(path, sizeof(path));
+    config_set_t *cfg = configAlloc(0, NULL, path);
+    if (!cfg) return;
+    if (configRead(cfg)) {
+        int slot = 0;
+        for (struct config_value_t *v = cfg->head; v && slot < KC_MAX_PDF_BOOKMARKS; v = v->next) {
+            if (!v->key[0] || v->key[0] == '#') continue;
+            int pg = atoi(v->val);
+            if (pg >= 0) {
+                snprintf(gPdfBookmarks[slot].gameId, sizeof(gPdfBookmarks[slot].gameId), "%s", v->key);
+                gPdfBookmarks[slot].page = pg;
+                slot++;
+            }
+        }
+        gPdfBookmarkNext = slot;
+    }
+    configFree(cfg);
+}
+
+static void kcPersistBookmarks(void)
+{
+    char path[160];
+    kcBookmarkPath(path, sizeof(path));
+    config_set_t *cfg = configAlloc(0, NULL, path);
+    if (!cfg) return;
+    for (int i = 0; i < KC_MAX_PDF_BOOKMARKS; i++) {
+        if (gPdfBookmarks[i].gameId[0] && gPdfBookmarks[i].page > 0)
+            configSetInt(cfg, gPdfBookmarks[i].gameId, gPdfBookmarks[i].page);
+    }
+    configWrite(cfg);
+    configFree(cfg);
+}
+
+static int kcGetBookmark(const char *gameId)
+{
+    if (!gameId || !*gameId) return 0;
+    kcLoadBookmarks();
+    for (int i = 0; i < KC_MAX_PDF_BOOKMARKS; i++) {
+        if (gPdfBookmarks[i].gameId[0] && strcmp(gPdfBookmarks[i].gameId, gameId) == 0)
+            return gPdfBookmarks[i].page;
+    }
+    return 0;
+}
+
+static void kcSaveBookmark(const char *gameId, int page)
+{
+    if (!gameId || !*gameId || page < 0) return;
+    kcLoadBookmarks();
+    for (int i = 0; i < KC_MAX_PDF_BOOKMARKS; i++) {
+        if (gPdfBookmarks[i].gameId[0] && strcmp(gPdfBookmarks[i].gameId, gameId) == 0) {
+            if (gPdfBookmarks[i].page != page) {
+                gPdfBookmarks[i].page = page;
+                kcPersistBookmarks();
+            }
+            return;
+        }
+    }
+    int slot = gPdfBookmarkNext % KC_MAX_PDF_BOOKMARKS;
+    gPdfBookmarkNext++;
+    snprintf(gPdfBookmarks[slot].gameId, sizeof(gPdfBookmarks[slot].gameId), "%s", gameId);
+    gPdfBookmarks[slot].page = page;
+    kcPersistBookmarks();
 }
 
 static int findArtFile(const char *suffix, char *outPath, int outSz)
 {
     if (!gGameId[0]) return 0;
-    static const char *exts[] = { "png", "jpg", "jpeg", "PNG", "JPG", "JPEG" };
-    const char *roots[4];
-    int nRoots = 0;
-    if (gPrefix[0]) roots[nRoots++] = gPrefix;
-    roots[nRoots++] = "mass0:/";
-    roots[nRoots++] = "mass:/";
-    roots[nRoots++] = "smb0:/";
-
-    for (int r = 0; r < nRoots; r++) {
-        for (int e = 0; e < 6; e++) {
-            snprintf(outPath, outSz, "%sART/%s_%s.%s", roots[r], gGameId, suffix, exts[e]);
+    static const char *exts[2] = { "png", "jpg" };
+    if (gPrefix[0]) {
+        const char *sep = kcPathSep(gPrefix);
+        for (int e = 0; e < 2; e++) {
+            snprintf(outPath, outSz, "%sART%s%s_%s.%s", gPrefix, sep, gGameId, suffix, exts[e]);
             if (fileExists(outPath)) return 1;
         }
+        outPath[0] = '\0';
+        return 0;
+    }
+    for (int e = 0; e < 2; e++) {
+        snprintf(outPath, outSz, "mass0:/ART/%s_%s.%s", gGameId, suffix, exts[e]);
+        if (fileExists(outPath)) return 1;
+    }
+    for (int e = 0; e < 2; e++) {
+        snprintf(outPath, outSz, "smb0:ART\\%s_%s.%s", gGameId, suffix, exts[e]);
+        if (fileExists(outPath)) return 1;
     }
     outPath[0] = '\0';
     return 0;
@@ -224,42 +502,84 @@ static int findArtFile(const char *suffix, char *outPath, int outSz)
 static int findManualFile(char *outPath, int outSz)
 {
     if (!gGameId[0]) return 0;
-    static const char *exts[] = { "pdf", "PDF" };
-    const char *roots[4];
-    int nRoots = 0;
-    if (gPrefix[0]) roots[nRoots++] = gPrefix;
-    roots[nRoots++] = "mass0:/";
-    roots[nRoots++] = "mass:/";
-    roots[nRoots++] = "smb0:/";
-
-    for (int r = 0; r < nRoots; r++) {
-        for (int e = 0; e < 2; e++) {
-            snprintf(outPath, outSz, "%sART/%s_MANUAL.%s", roots[r], gGameId, exts[e]);
-            if (fileExists(outPath)) return 1;
-        }
+    if (gPrefix[0]) {
+        const char *sep = kcPathSep(gPrefix);
+        snprintf(outPath, outSz, "%sART%s%s_MANUAL.pdf", gPrefix, sep, gGameId);
+        if (fileExists(outPath)) return 1;
+        outPath[0] = '\0';
+        return 0;
     }
+    snprintf(outPath, outSz, "mass0:/ART/%s_MANUAL.pdf", gGameId);
+    if (fileExists(outPath)) return 1;
+    snprintf(outPath, outSz, "smb0:ART\\%s_MANUAL.pdf", gGameId);
+    if (fileExists(outPath)) return 1;
     outPath[0] = '\0';
     return 0;
 }
 
-/* Native libpng loader -> RGBA8888 */
+static u8 *kcReadWholeFile(const char *path, int maxBytes, int *outSize)
+{
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    int sz = lseek(fd, 0, SEEK_END);
+    if (sz <= 0 || sz > maxBytes || lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return NULL;
+    }
+    u8 *buf = (u8 *)malloc((size_t)sz);
+    if (!buf) { close(fd); return NULL; }
+    int gotTotal = 0;
+    while (gotTotal < sz) {
+        int chunk = sz - gotTotal;
+        if (chunk > 32768) chunk = 32768;
+        int n = read(fd, buf + gotTotal, chunk);
+        if (n <= 0) { free(buf); close(fd); return NULL; }
+        gotTotal += n;
+    }
+    close(fd);
+    *outSize = sz;
+    return buf;
+}
+
+typedef struct { const u8 *data; int size; int pos; } KcPngMem;
+static void kcPngReadMem(png_structp png, png_bytep out, png_size_t len)
+{
+    KcPngMem *m = (KcPngMem *)png_get_io_ptr(png);
+    if (!m || m->pos + (int)len > m->size) png_error(png, "EOF");
+    memcpy(out, m->data + m->pos, len);
+    m->pos += (int)len;
+}
+
+/* Native libpng loader from single 32KB-chunked RAM buffer -> RGBA8888 */
 static int loadPngRgba(const char *path, u8 **outRgba, int *outW, int *outH)
 {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
+    int fsize = 0;
+    u8 *fbuf = kcReadWholeFile(path, 2 * 1024 * 1024, &fsize);
+    if (!fbuf) return 0;
+
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    if (!png) { fclose(fp); return 0; }
+    if (!png) { free(fbuf); return 0; }
     png_infop info = png_create_info_struct(png);
-    if (!info) { png_destroy_read_struct(&png, NULL, NULL); fclose(fp); return 0; }
+    if (!info) { png_destroy_read_struct(&png, NULL, NULL); free(fbuf); return 0; }
+    u8 *rgba = NULL;
+    png_bytep *rows = NULL;
     if (setjmp(png_jmpbuf(png))) {
+        if (rows) free(rows);
+        if (rgba) free(rgba);
         png_destroy_read_struct(&png, &info, NULL);
-        fclose(fp);
+        free(fbuf);
         return 0;
     }
-    png_init_io(png, fp);
+    KcPngMem mem = { fbuf, fsize, 0 };
+    png_set_read_fn(png, &mem, kcPngReadMem);
     png_read_info(png, info);
     int w = (int)png_get_image_width(png, info);
     int h = (int)png_get_image_height(png, info);
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) {
+        png_destroy_read_struct(&png, &info, NULL);
+        free(fbuf);
+        return 0;
+    }
     png_byte ct = png_get_color_type(png, info);
     png_byte bd = png_get_bit_depth(png, info);
     if (bd == 16) png_set_strip_16(png);
@@ -272,20 +592,20 @@ static int loadPngRgba(const char *path, u8 **outRgba, int *outW, int *outH)
         png_set_gray_to_rgb(png);
     png_read_update_info(png, info);
 
-    u8 *rgba = (u8 *)malloc((size_t)w * (size_t)h * 4);
-    png_bytep *rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
+    rgba = (u8 *)malloc((size_t)w * (size_t)h * 4);
+    rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
     if (!rgba || !rows) {
         if (rgba) free(rgba);
         if (rows) free(rows);
         png_destroy_read_struct(&png, &info, NULL);
-        fclose(fp);
+        free(fbuf);
         return 0;
     }
     for (int y = 0; y < h; y++) rows[y] = rgba + (size_t)y * (size_t)w * 4;
     png_read_image(png, rows);
     free(rows);
     png_destroy_read_struct(&png, &info, NULL);
-    fclose(fp);
+    free(fbuf);
     *outRgba = rgba; *outW = w; *outH = h;
     return 1;
 }
@@ -295,32 +615,44 @@ static void imgJpgErrExit(j_common_ptr c) { longjmp(((ImgJpgErr *)c->err)->jb, 1
 
 static int loadJpgRgb(const char *path, u8 **outRgb, int *outW, int *outH)
 {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
+    int fsize = 0;
+    u8 *fbuf = kcReadWholeFile(path, 2 * 1024 * 1024, &fsize);
+    if (!fbuf) return 0;
+
     struct jpeg_decompress_struct cinfo;
     ImgJpgErr jerr;
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = imgJpgErrExit;
+    u8 *rgb = NULL;
     if (setjmp(jerr.jb)) {
+        if (rgb) free(rgb);
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fbuf);
         return 0;
     }
     jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
+    jpeg_mem_src(&cinfo, fbuf, (unsigned long)fsize);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fbuf);
         return 0;
     }
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = 1;
+    if (cinfo.image_width > 1024 || cinfo.image_height > 1024) cinfo.scale_denom = 4;
+    else if (cinfo.image_width > 512 || cinfo.image_height > 512) cinfo.scale_denom = 2;
+
     cinfo.out_color_space = JCS_RGB;
+    cinfo.dct_method = JDCT_IFAST;
+    cinfo.do_fancy_upsampling = FALSE;
+    cinfo.do_block_smoothing = FALSE;
     jpeg_start_decompress(&cinfo);
     int w = (int)cinfo.output_width, h = (int)cinfo.output_height;
-    u8 *rgb = (u8 *)malloc((size_t)w * (size_t)h * 3);
+    rgb = (u8 *)malloc((size_t)w * (size_t)h * 3);
     if (!rgb) {
         jpeg_finish_decompress(&cinfo);
         jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
+        free(fbuf);
         return 0;
     }
     while ((int)cinfo.output_scanline < h) {
@@ -329,7 +661,7 @@ static int loadJpgRgb(const char *path, u8 **outRgb, int *outW, int *outH)
     }
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
-    fclose(fp);
+    free(fbuf);
     *outRgb = rgb; *outW = w; *outH = h;
     return 1;
 }
@@ -349,19 +681,35 @@ static int loadKcTexPot(KcTex *dst, const char *path, int dstW, int dstH, int op
         return 0;
     }
 
+    /* Fast fixed-point 2x2 bilinear resampling (anti-aliased, eliminates jagged 3D edges!) */
     if (opaque24) {
         u8 *buf = (u8 *)memalign(128, (size_t)dstW * (size_t)dstH * 3);
         if (!buf) { free(src); return 0; }
+        int stepX = (sw > 1 && dstW > 1) ? (((sw - 1) << 12) / (dstW - 1)) : 0;
+        int stepY = (sh > 1 && dstH > 1) ? (((sh - 1) << 12) / (dstH - 1)) : 0;
         for (int y = 0; y < dstH; y++) {
-            int sy = (y * sh) / dstH;
-            const u8 *row = src + (size_t)sy * (size_t)sw * (size_t)bpp;
+            int fy = y * stepY;
+            int y0 = fy >> 12;
+            int y1 = (y0 + 1 < sh) ? (y0 + 1) : y0;
+            int wy = (fy >> 4) & 0xFF;
+            int iwy = 256 - wy;
+            const u8 *r0 = src + (size_t)y0 * (size_t)sw * (size_t)bpp;
+            const u8 *r1 = src + (size_t)y1 * (size_t)sw * (size_t)bpp;
             u8 *out = buf + (size_t)y * (size_t)dstW * 3;
             for (int x = 0; x < dstW; x++) {
-                int sx = (x * sw) / dstW;
-                const u8 *p = row + (size_t)sx * (size_t)bpp;
-                out[x * 3 + 0] = p[0];
-                out[x * 3 + 1] = p[1];
-                out[x * 3 + 2] = p[2];
+                int fx = x * stepX;
+                int x0 = fx >> 12;
+                int x1 = (x0 + 1 < sw) ? (x0 + 1) : x0;
+                int wx = (fx >> 4) & 0xFF;
+                int iwx = 256 - wx;
+                const u8 *p00 = r0 + (size_t)x0 * (size_t)bpp;
+                const u8 *p10 = r0 + (size_t)x1 * (size_t)bpp;
+                const u8 *p01 = r1 + (size_t)x0 * (size_t)bpp;
+                const u8 *p11 = r1 + (size_t)x1 * (size_t)bpp;
+                int w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
+                out[x * 3 + 0] = (u8)((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768) >> 16);
+                out[x * 3 + 1] = (u8)((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768) >> 16);
+                out[x * 3 + 2] = (u8)((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768) >> 16);
             }
         }
         dst->tex.PSM = GS_PSM_CT24;
@@ -369,15 +717,37 @@ static int loadKcTexPot(KcTex *dst, const char *path, int dstW, int dstH, int op
     } else {
         u32 *buf = (u32 *)memalign(128, (size_t)dstW * (size_t)dstH * 4);
         if (!buf) { free(src); return 0; }
+        int stepX = (sw > 1 && dstW > 1) ? (((sw - 1) << 12) / (dstW - 1)) : 0;
+        int stepY = (sh > 1 && dstH > 1) ? (((sh - 1) << 12) / (dstH - 1)) : 0;
         for (int y = 0; y < dstH; y++) {
-            int sy = (y * sh) / dstH;
-            const u8 *row = src + (size_t)sy * (size_t)sw * (size_t)bpp;
+            int fy = y * stepY;
+            int y0 = fy >> 12;
+            int y1 = (y0 + 1 < sh) ? (y0 + 1) : y0;
+            int wy = (fy >> 4) & 0xFF;
+            int iwy = 256 - wy;
+            const u8 *r0 = src + (size_t)y0 * (size_t)sw * (size_t)bpp;
+            const u8 *r1 = src + (size_t)y1 * (size_t)sw * (size_t)bpp;
             u32 *out = buf + (size_t)y * (size_t)dstW;
             for (int x = 0; x < dstW; x++) {
-                int sx = (x * sw) / dstW;
-                const u8 *p = row + (size_t)sx * (size_t)bpp;
-                u32 a = (bpp == 4) ? (((u32)p[3] * 128U + 127U) / 255U) : 0x80U;
-                out[x] = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | (a << 24);
+                int fx = x * stepX;
+                int x0 = fx >> 12;
+                int x1 = (x0 + 1 < sw) ? (x0 + 1) : x0;
+                int wx = (fx >> 4) & 0xFF;
+                int iwx = 256 - wx;
+                const u8 *p00 = r0 + (size_t)x0 * (size_t)bpp;
+                const u8 *p10 = r0 + (size_t)x1 * (size_t)bpp;
+                const u8 *p01 = r1 + (size_t)x0 * (size_t)bpp;
+                const u8 *p11 = r1 + (size_t)x1 * (size_t)bpp;
+                int w00 = iwx * iwy, w10 = wx * iwy, w01 = iwx * wy, w11 = wx * wy;
+                u32 rr = (u32)((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768) >> 16);
+                u32 gg = (u32)((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768) >> 16);
+                u32 bb = (u32)((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768) >> 16);
+                u32 aa = 0x80U;
+                if (bpp == 4) {
+                    u32 a255 = (u32)((p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768) >> 16);
+                    aa = (a255 * 128U + 127U) / 255U;
+                }
+                out[x] = rr | (gg << 8) | (bb << 16) | (aa << 24);
             }
         }
         dst->tex.PSM = GS_PSM_CT32;
@@ -396,14 +766,169 @@ static int loadKcTexPot(KcTex *dst, const char *path, int dstW, int dstH, int op
     return 1;
 }
 
+/* Compact 5x7 uppercase glyph bitmap for procedural 3D PS2/PS1 spine labels when _LAB is absent */
+static const u8 *kcSpineGlyph5x7(char ch)
+{
+    static const u8 digits[10][5] = {
+        {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46},
+        {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
+        {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03}, {0x36,0x49,0x49,0x49,0x36},
+        {0x06,0x49,0x49,0x29,0x1E}
+    };
+    static const u8 letters[26][5] = {
+        {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+        {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01},
+        {0x3E,0x41,0x49,0x49,0x7A}, {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00},
+        {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
+        {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+        {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46},
+        {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F},
+        {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F}, {0x63,0x14,0x08,0x14,0x63},
+        {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}
+    };
+    static const u8 dash[5]  = {0x08,0x08,0x08,0x08,0x08};
+    static const u8 under[5] = {0x40,0x40,0x40,0x40,0x40};
+    static const u8 dot[5]   = {0x00,0x60,0x60,0x00,0x00};
+    static const u8 colon[5] = {0x00,0x36,0x36,0x00,0x00};
+    static const u8 amp[5]   = {0x36,0x49,0x55,0x22,0x50};
+    static const u8 blank[5] = {0x00,0x00,0x00,0x00,0x00};
+
+    unsigned char uc = (unsigned char)toupper((unsigned char)ch);
+    if (uc >= '0' && uc <= '9') return digits[uc - '0'];
+    if (uc >= 'A' && uc <= 'Z') return letters[uc - 'A'];
+    if (uc == '-') return dash;
+    if (uc == '_') return under;
+    if (uc == '.') return dot;
+    if (uc == ':') return colon;
+    if (uc == '&') return amp;
+    return blank;
+}
+
+static void kcPutSpinePx(u8 *buf, int x, int y, u8 r, u8 g, u8 b)
+{
+    if ((unsigned)x >= 32U || (unsigned)y >= 256U) return;
+    u8 *p = buf + (y * 32 + x) * 3;
+    p[0] = r; p[1] = g; p[2] = b;
+}
+
+/* Draw horizontal 5x7 text (for top "PS2"/"PS1" header cap) */
+static void kcDrawSpineHoriz(u8 *buf, int x0, int y0, const char *s, u8 r, u8 g, u8 b)
+{
+    for (int i = 0; s[i]; i++) {
+        const u8 *gl = kcSpineGlyph5x7(s[i]);
+        for (int gx = 0; gx < 5; gx++) {
+            for (int gy = 0; gy < 7; gy++) {
+                if (gl[gx] & (1 << gy))
+                    kcPutSpinePx(buf, x0 + i * 6 + gx, y0 + gy, r, g, b);
+            }
+        }
+    }
+}
+
+/* Draw 90-degree clockwise rotated text top-to-bottom along the 32x256 spine */
+static void kcDrawSpineVert(u8 *buf, int centerX, int yStart, int yMax, const char *s, int scale, u8 r, u8 g, u8 b)
+{
+    int curY = yStart;
+    for (int i = 0; s[i]; i++) {
+        unsigned char uc = (unsigned char)s[i];
+        if (uc >= 0x80) continue; /* skip multi-byte UTF-8 continuation cleanly */
+        if (uc == ' ') {
+            curY += 4 * scale;
+            if (curY >= yMax) break;
+            continue;
+        }
+        const u8 *gl = kcSpineGlyph5x7((char)uc);
+        if (curY + 5 * scale >= yMax) break;
+        int xLeft = centerX - (7 * scale) / 2;
+        for (int gx = 0; gx < 5; gx++) {
+            for (int gy = 0; gy < 7; gy++) {
+                if (gl[gx] & (1 << gy)) {
+                    int px0 = xLeft + (6 - gy) * scale;
+                    int py0 = curY + gx * scale;
+                    for (int sy = 0; sy < scale; sy++)
+                        for (int sx = 0; sx < scale; sx++)
+                            kcPutSpinePx(buf, px0 + sx, py0 + sy, r, g, b);
+                }
+            }
+        }
+        curY += 6 * scale;
+    }
+}
+
+static void buildProceduralSpine(KcTex *dst)
+{
+    freeKcTex(dst);
+    u8 *buf = (u8 *)memalign(128, 32 * 256 * 3);
+    if (!buf) return;
+
+    u64 acc = modernUIAccentColor(0);
+    u8 ar = (u8)(acc & 255), ag = (u8)((acc >> 8) & 255), ab = (u8)((acc >> 16) & 255);
+
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 32; x++) {
+            int shade = (x < 3 || x > 28) ? 10 : 17;
+            u8 r = (u8)shade, g = (u8)(shade + 2), b = (u8)(shade + 6);
+            /* Authentic top PS2 / PS1 header block (y = 0..36) */
+            if (y < 34) {
+                r = 12; g = 13; b = 17;
+            } else if (y >= 34 && y < 38) {
+                r = ar; g = ag; b = ab;
+            } else if (y >= 224 && y < 226) {
+                r = (u8)(ar / 2); g = (u8)(ag / 2); b = (u8)(ab / 2);
+            } else if (y >= 226) {
+                r = 232; g = 235; b = 240; /* Crisp white bottom serial box like real PS2 spines */
+            }
+            kcPutSpinePx(buf, x, y, r, g, b);
+        }
+    }
+
+    kcDrawSpineHoriz(buf, 8, 13, (gPlatformKind == 1) ? "PS1" : "PS2", 242, 245, 250);
+    kcDrawSpineVert(buf, 16, 48, 218, gGameTitle[0] ? gGameTitle : "PLAYSTATION", 1, 232, 236, 244);
+
+    if (gGameId[0]) {
+        char shortId[16];
+        snprintf(shortId, sizeof(shortId), "%.4s", gGameId);
+        kcDrawSpineHoriz(buf, 5, 234, shortId, 16, 18, 24);
+        if (strlen(gGameId) >= 11) {
+            char numId[16];
+            snprintf(numId, sizeof(numId), "%.3s%.2s", gGameId + 5, gGameId + 9);
+            kcDrawSpineHoriz(buf, 2, 244, numId, 28, 32, 42);
+        }
+    }
+
+    dst->tex.Width = 32;
+    dst->tex.Height = 256;
+    dst->tex.PSM = GS_PSM_CT24;
+    dst->tex.Filter = GS_FILTER_LINEAR;
+    dst->tex.Delayed = 1;
+    dst->tex.Mem = (u32 *)buf;
+    rmInvalidateTexture(&dst->tex);
+    dst->origW = 32;
+    dst->origH = 256;
+    dst->loaded = 1;
+}
+
 static void stepLazySideArt(void)
 {
-    /* NEVER do USB I/O during pull-out animation! */
+    /* NEVER do USB/SMB I/O during pull-out animation! */
     if (gPullAnim < 0.99f) return;
     char path[256];
     if (!gSpineTried) {
         gSpineTried = 1;
-        if (findArtFile("LAB", path, sizeof(path))) loadKcTexPot(&gTexSpine, path, 32, 256, 1);
+        if (!findArtFile("LAB", path, sizeof(path)) || !loadKcTexPot(&gTexSpine, path, 32, 256, 1)) {
+            buildProceduralSpine(&gTexSpine);
+        }
+        return;
+    }
+    if (!gManualChecked) {
+        gManualChecked = 1;
+        gHasManual = findManualFile(path, sizeof(path));
+        return;
+    }
+    /* Load disc art (_ICO) on-demand when opening the case or launching */
+    if (!gDiscTried && !gSharedDisc && (gIsOpen || gLaunchSeq)) {
+        gDiscTried = 1;
+        if (findArtFile("ICO", path, sizeof(path))) loadKcTexPot(&gTexDisc, path, 256, 256, 0);
         return;
     }
     /* Load crisp 256x256 CT24 back cover ONLY when rotating toward the back */
@@ -510,8 +1035,312 @@ static void pushSubdivTexUV(Face3D *list, int *cnt, int maxCnt,
     }
 }
 
+/* Authentic 1:1 Original Sony PlayStation 1 Jewel Case (Sketchfab PAL/Original 1:1 proportions):
+ * - Substantial thick crystal-clear polystyrene shell (W=1.54, H=1.44, D=0.22)
+ * - Left matte-charcoal embossed "PlayStation" hinge bar + bright vertical crystal divider rib
+ * - Spine art visible behind clear crystal acrylic on BOTH left AND right side walls!
+ * - Clear crystal-acrylic front door pivoting on single left hinge with 4 sleek clear retainer tabs
+ * - Molded dark-charcoal inner CD tray with finger cutouts & 12-tooth starburst spindle */
+static void renderPs1JewelCase3D(float cx, float cy, float baseScale, float yaw, float pitch)
+{
+    float scale = baseScale * (gZoom > 0.1f ? gZoom : 1.0f);
+    const float W = 1.54f, H = 1.44f, D = 0.22f;
+    const float hw = W * 0.5f, hh = H * 0.5f, hd = D * 0.5f;
+    const float barW = W * 0.118f; /* Matte charcoal left embossed PlayStation hinge bar */
+    const float rimT = 0.038f;     /* Crystal-clear acrylic perimeter frame */
+    const float ribW = 0.022f;     /* Bright vertical crystal acrylic rib separating bar & cover */
+    float shiftX  = gOpenAnim * 0.70f;
+    float openAng = gOpenAnim * 2.55f; /* Single-hinge clear lid swings open smoothly ~146 degrees */
+    int isOpen = (gOpenAnim > 0.03f);
+
+    gCosY = cosf(yaw);     gSinY = sinf(yaw);
+    gCosP = cosf(pitch);   gSinP = sinf(pitch);
+    gCosH = cosf(openAng); gSinH = sinf(openAng);
+    gProjCx = cx; gProjCy = cy; gProjScaleF = scale * 3.8f;
+
+    u64 colTrayDark = kcRgba(20, 22, 27, 128);
+    u64 colAcrylic  = kcRgba(176, 192, 212, 46);  /* True translucent crystal glass */
+    u64 colAcryEdge = kcRgba(226, 238, 252, 76);  /* Crisp clear acrylic bevel */
+    u64 colAcrySpec = kcRgba(248, 252, 255, 108); /* Razor-sharp crystal catchlight */
+    u64 colAcryGlass= kcRgba(198, 214, 234, 24);  /* See-through open acrylic door */
+    u64 colAcryTab  = kcRgba(224, 236, 250, 74);  /* Sleek clear booklet tabs */
+    u64 colWhite    = kcTexWhite();
+
+    Face3D faces[108];
+    int fCount = 0;
+
+    float lx = -hw + shiftX;
+    float rx =  hw + shiftX;
+    float hingeX = lx + 0.008f;
+    float hingeZ = hd;
+
+    Vec3 bTL = { lx,  hh, -hd }, bTR = { rx,  hh, -hd };
+    Vec3 bBR = { rx, -hh, -hd }, bBL = { lx, -hh, -hd };
+    Vec3 mTL = { lx,  hh, hd * 0.35f }, mTR = { rx,  hh, hd * 0.35f };
+    Vec3 mBR = { rx, -hh, hd * 0.35f }, mBL = { lx, -hh, hd * 0.35f };
+
+    int subCols = (fabsf(yaw) < 0.14f && fabsf(pitch) < 0.14f && !isOpen) ? 1 : 2;
+    int subRows = subCols;
+    GSTEXTURE *frontTex = getFrontTex();
+
+    /* 1. Rear of Case (clear acrylic crystal frame around all 4 sides of back tray insert!) */
+    float backZ = pushFace(faces, &fCount, 108, bTR, bTL, bBL, bBR, colTrayDark, NULL, 0,0,0,0, 0, 0, 0.0f, 1);
+    if (backZ > -900.0f) {
+        GSTEXTURE *backArt = gTexBack.loaded ? &gTexBack.tex : (getBgTex() ? getBgTex() : frontTex);
+        if (backArt && backArt->Mem) {
+            u64 backTint = gTexBack.loaded ? colWhite : GS_SETREG_RGBAQ(0x3C, 0x40, 0x4A, 0x80, 0x00);
+            Vec3 baTL = { lx + rimT,  hh - rimT, -hd - 0.004f };
+            Vec3 baTR = { rx - rimT,  hh - rimT, -hd - 0.004f };
+            Vec3 baBR = { rx - rimT, -hh + rimT, -hd - 0.004f };
+            Vec3 baBL = { lx + rimT, -hh + rimT, -hd - 0.004f };
+            pushSubdivTexUV(faces, &fCount, 108, baTR, baTL, baBL, baBR, backTint, backArt,
+                            0.5f, 0.5f, (float)backArt->Width - 0.5f, (float)backArt->Height - 0.5f, subCols, subRows, backZ + 0.004f);
+        }
+        /* Translucent clear acrylic outer rear frame on all 4 edges (Sketchfab #6!) */
+        Vec3 btTL = { lx, hh, -hd - 0.006f }, btTR = { rx, hh, -hd - 0.006f };
+        Vec3 btBR = { rx, hh - rimT, -hd - 0.006f }, btBL = { lx, hh - rimT, -hd - 0.006f };
+        pushFace(faces, &fCount, 108, btTR, btTL, btBL, btBR, colAcryEdge, NULL, 0,0,0,0, 0, 1, backZ + 0.006f, 0);
+        Vec3 bbTL = { lx, -hh + rimT, -hd - 0.006f }, bbTR = { rx, -hh + rimT, -hd - 0.006f };
+        Vec3 bbBR = { rx, -hh, -hd - 0.006f }, bbBL = { lx, -hh, -hd - 0.006f };
+        pushFace(faces, &fCount, 108, bbTR, bbTL, bbBL, bbBR, colAcryEdge, NULL, 0,0,0,0, 0, 1, backZ + 0.006f, 0);
+        Vec3 blTL = { lx, hh - rimT, -hd - 0.006f }, blTR = { lx + rimT, hh - rimT, -hd - 0.006f };
+        Vec3 blBR = { lx + rimT, -hh + rimT, -hd - 0.006f }, blBL = { lx, -hh + rimT, -hd - 0.006f };
+        pushFace(faces, &fCount, 108, blTR, blTL, blBL, blBR, colAcrylic, NULL, 0,0,0,0, 0, 1, backZ + 0.006f, 0);
+        Vec3 brTL = { rx - rimT, hh - rimT, -hd - 0.006f }, brTR = { rx, hh - rimT, -hd - 0.006f };
+        Vec3 brBR = { rx, -hh + rimT, -hd - 0.006f }, brBL = { rx - rimT, -hh + rimT, -hd - 0.006f };
+        pushFace(faces, &fCount, 108, brTR, brTL, brBL, brBR, colAcrylic, NULL, 0,0,0,0, 0, 1, backZ + 0.006f, 0);
+    }
+
+    /* 2. Molded 1:1 Black PS1 CD Tray Interior (embossed left bar + recessed well + 12-tooth starburst spindle!) */
+    float innerTrayZ = -999.0f;
+    if (isOpen && gPs1TrayTex.Mem) {
+        Vec3 tTL = { lx, hh, -hd + 0.014f }, tTR = { rx, hh, -hd + 0.014f };
+        Vec3 tBR = { rx, -hh, -hd + 0.014f }, tBL = { lx, -hh, -hd + 0.014f };
+        innerTrayZ = pushFace(faces, &fCount, 108, tTL, tTR, tBR, tBL, colWhite,
+                              &gPs1TrayTex, 0.5f, 0.5f, 255.5f, 255.5f, 0, 0, 0.0f, 1);
+    }
+
+    /* 3. Clear Crystal-Acrylic Top & Bottom Outer Walls + DOUBLE SPINE (LEFT & RIGHT walls, Sketchfab #5, #7, #8!) */
+    pushFace(faces, &fCount, 108, bTL, bTR, mTR, mTL, colAcryEdge, NULL, 0,0,0,0, isOpen, 0, 0.0f, 0);
+    pushFace(faces, &fCount, 108, mBL, mBR, bBR, bBL, colAcryEdge, NULL, 0,0,0,0, isOpen, 0, 0.0f, 0);
+
+    /* Right Spine Wall (with clear crystal acrylic border + spine artwork just like Sketchfab #8!) */
+    float rSpineFrontZ = isOpen ? (hd * 0.35f) : (hd - 0.006f);
+    Vec3 rsFT = { rx,  hh, rSpineFrontZ }, rsFB = { rx, -hh, rSpineFrontZ };
+    Vec3 rsBT = { rx,  hh, -hd },          rsBB = { rx, -hh, -hd };
+    float rSpineZ = pushFace(faces, &fCount, 108, rsFT, rsBT, rsBB, rsFB, colTrayDark, NULL, 0,0,0,0, isOpen, 0, 0.0f, 1);
+    if (rSpineZ > -900.0f) {
+        if (gTexSpine.loaded) {
+            Vec3 rsaFT = { rx + 0.003f,  hh - rimT, rSpineFrontZ - 0.020f };
+            Vec3 rsaBT = { rx + 0.003f,  hh - rimT, -hd + 0.022f };
+            Vec3 rsaBB = { rx + 0.003f, -hh + rimT, -hd + 0.022f };
+            Vec3 rsaFB = { rx + 0.003f, -hh + rimT, rSpineFrontZ - 0.020f };
+            pushSubdivTexUV(faces, &fCount, 108, rsaFT, rsaBT, rsaBB, rsaFB, colWhite, &gTexSpine.tex,
+                            0.5f, 0.5f, (float)gTexSpine.tex.Width - 0.5f, (float)gTexSpine.tex.Height - 0.5f, 1, 2, rSpineZ + 0.004f);
+        }
+        /* Translucent clear acrylic glaze over right spine */
+        Vec3 rgFT = { rx + 0.006f, hh, rSpineFrontZ }, rgBT = { rx + 0.006f, hh, -hd };
+        Vec3 rgBB = { rx + 0.006f, -hh, -hd },         rgFB = { rx + 0.006f, -hh, rSpineFrontZ };
+        pushFace(faces, &fCount, 108, rgFT, rgBT, rgBB, rgFB, colAcrylic, NULL, 0,0,0,0, 0, 1, rSpineZ + 0.007f, 0);
+    }
+
+    /* Left Spine Wall (with clear crystal acrylic border + spine artwork just like Sketchfab #5 & #7!) */
+    Vec3 spBT = { lx,  hh, -hd }, spBB = { lx, -hh, -hd };
+    Vec3 spFT = { lx,  hh,  hd }, spFB = { lx, -hh,  hd };
+    float spineZ = pushFace(faces, &fCount, 108, spBT, spFT, spFB, spBB, colTrayDark, NULL, 0,0,0,0, 0, 0, 0.0f, 1);
+    if (spineZ > -900.0f) {
+        if (gTexSpine.loaded) {
+            Vec3 saBT = { lx - 0.003f,  hh - rimT, -hd + 0.024f };
+            Vec3 saBB = { lx - 0.003f, -hh + rimT, -hd + 0.024f };
+            Vec3 saFT = { lx - 0.003f,  hh - rimT,  hd - 0.024f };
+            Vec3 saFB = { lx - 0.003f, -hh + rimT,  hd - 0.024f };
+            pushSubdivTexUV(faces, &fCount, 108, saBT, saFT, saFB, saBB, colWhite, &gTexSpine.tex,
+                            0.5f, 0.5f, (float)gTexSpine.tex.Width - 0.5f, (float)gTexSpine.tex.Height - 0.5f, 1, 2, spineZ + 0.004f);
+        }
+        /* Translucent clear acrylic glaze & crystal edges over left spine */
+        Vec3 lgBT = { lx - 0.006f, hh, -hd }, lgFT = { lx - 0.006f, hh, hd };
+        Vec3 lgFB = { lx - 0.006f, -hh, hd }, lgBB = { lx - 0.006f, -hh, -hd };
+        pushFace(faces, &fCount, 108, lgBT, lgFT, lgFB, lgBB, colAcrylic, NULL, 0,0,0,0, 0, 1, spineZ + 0.007f, 0);
+    }
+
+    /* 4. Single-Hinge Crystal-Clear Acrylic Front Lid (pivots around left hinge pins!) */
+    Vec3 fTL  = rotateAroundYFast((Vec3){ lx,  hh, hd }, hingeX, hingeZ);
+    Vec3 fTR  = rotateAroundYFast((Vec3){ rx,  hh, hd }, hingeX, hingeZ);
+    Vec3 fBR  = rotateAroundYFast((Vec3){ rx, -hh, hd }, hingeX, hingeZ);
+    Vec3 fBL  = rotateAroundYFast((Vec3){ lx, -hh, hd }, hingeX, hingeZ);
+    Vec3 fmTL = rotateAroundYFast((Vec3){ lx,  hh, hd * 0.35f }, hingeX, hingeZ);
+    Vec3 fmTR = rotateAroundYFast((Vec3){ rx,  hh, hd * 0.35f }, hingeX, hingeZ);
+    Vec3 fmBR = rotateAroundYFast((Vec3){ rx, -hh, hd * 0.35f }, hingeX, hingeZ);
+    Vec3 fmBL = rotateAroundYFast((Vec3){ lx, -hh, hd * 0.35f }, hingeX, hingeZ);
+
+    /* Clear crystal-acrylic lid perimeter edges (top, bottom, right) */
+    pushFace(faces, &fCount, 108, fTR, fmTR, fmBR, fBR, colAcryEdge, NULL, 0,0,0,0, isOpen, 0, 0.0f, 0);
+    pushFace(faces, &fCount, 108, fmTL, fmTR, fTR, fTL, colAcryEdge, NULL, 0,0,0,0, isOpen, 0, 0.0f, 0);
+    pushFace(faces, &fCount, 108, fBL, fBR, fmBR, fmBL, colAcryEdge, NULL, 0,0,0,0, isOpen, 0, 0.0f, 0);
+
+    /* Outer front face of the Jewel Case lid */
+    float frontZ = pushFace(faces, &fCount, 108, fTL, fTR, fBR, fBL,
+                            isOpen ? colAcryGlass : colTrayDark, NULL, 0,0,0,0, 0, 0, 0.0f, isOpen ? 0 : 1);
+    if (frontZ > -900.0f) {
+        /* Left matte-charcoal embossed "PlayStation" hinge bar visible through clear front (Sketchfab #5 & #9!) */
+        if (!isOpen && gPs1TrayTex.Mem) {
+            Vec3 barTL = rotateAroundYFast((Vec3){ lx + 0.012f, hh - rimT, hd + 0.003f }, hingeX, hingeZ);
+            Vec3 barTR = rotateAroundYFast((Vec3){ lx + barW,   hh - rimT, hd + 0.003f }, hingeX, hingeZ);
+            Vec3 barBR = rotateAroundYFast((Vec3){ lx + barW,  -hh + rimT, hd + 0.003f }, hingeX, hingeZ);
+            Vec3 barBL = rotateAroundYFast((Vec3){ lx + 0.012f,-hh + rimT, hd + 0.003f }, hingeX, hingeZ);
+            pushFace(faces, &fCount, 108, barTL, barTR, barBR, barBL, colWhite,
+                     &gPs1TrayTex, 4.5f, 8.0f, 33.5f, 248.0f, 0, 1, frontZ + 0.003f, 1);
+
+            /* Iconic bright vertical crystal-acrylic dividing rib between left bar and cover art! */
+            Vec3 ribTL = rotateAroundYFast((Vec3){ lx + barW,        hh - rimT, hd + 0.006f }, hingeX, hingeZ);
+            Vec3 ribTR = rotateAroundYFast((Vec3){ lx + barW + ribW, hh - rimT, hd + 0.006f }, hingeX, hingeZ);
+            Vec3 ribBR = rotateAroundYFast((Vec3){ lx + barW + ribW,-hh + rimT, hd + 0.006f }, hingeX, hingeZ);
+            Vec3 ribBL = rotateAroundYFast((Vec3){ lx + barW,       -hh + rimT, hd + 0.006f }, hingeX, hingeZ);
+            pushFace(faces, &fCount, 108, ribTL, ribTR, ribBR, ribBL, colAcrySpec, NULL, 0,0,0,0, 0, 1, frontZ + 0.006f, 0);
+        }
+
+        /* Square PS1 Cover Art framed cleanly inside the crystal-clear acrylic lid */
+        if (frontTex) {
+            float artL = lx + barW + ribW + 0.004f;
+            float artR = rx - rimT - 0.004f;
+            Vec3 faTL = rotateAroundYFast((Vec3){ artL,  hh - rimT - 0.004f, hd + 0.004f }, hingeX, hingeZ);
+            Vec3 faTR = rotateAroundYFast((Vec3){ artR,  hh - rimT - 0.004f, hd + 0.004f }, hingeX, hingeZ);
+            Vec3 faBR = rotateAroundYFast((Vec3){ artR, -hh + rimT + 0.004f, hd + 0.004f }, hingeX, hingeZ);
+            Vec3 faBL = rotateAroundYFast((Vec3){ artL, -hh + rimT + 0.004f, hd + 0.004f }, hingeX, hingeZ);
+            pushSubdivTexUV(faces, &fCount, 108, faTL, faTR, faBR, faBL, colWhite, frontTex,
+                            0.5f, 0.5f, (float)frontTex->Width - 0.5f, (float)frontTex->Height - 0.5f, subCols, subRows, frontZ + 0.004f);
+        }
+
+        /* Multi-layer crystal-clear acrylic top, bottom & right front frame + razor-thin white catchlight */
+        Vec3 tTL = rotateAroundYFast((Vec3){ lx, hh,        hd + 0.006f }, hingeX, hingeZ);
+        Vec3 tTR = rotateAroundYFast((Vec3){ rx, hh,        hd + 0.006f }, hingeX, hingeZ);
+        Vec3 tBR = rotateAroundYFast((Vec3){ rx, hh - rimT, hd + 0.006f }, hingeX, hingeZ);
+        Vec3 tBL = rotateAroundYFast((Vec3){ lx, hh - rimT, hd + 0.006f }, hingeX, hingeZ);
+        pushFace(faces, &fCount, 108, tTL, tTR, tBR, tBL, colAcrylic, NULL, 0,0,0,0, 0, 1, frontZ + 0.006f, 0);
+        Vec3 tsBR = rotateAroundYFast((Vec3){ rx, hh - 0.010f, hd + 0.007f }, hingeX, hingeZ);
+        Vec3 tsBL = rotateAroundYFast((Vec3){ lx, hh - 0.010f, hd + 0.007f }, hingeX, hingeZ);
+        pushFace(faces, &fCount, 108, tTL, tTR, tsBR, tsBL, colAcrySpec, NULL, 0,0,0,0, 0, 1, frontZ + 0.007f, 0);
+
+        Vec3 b2TL = rotateAroundYFast((Vec3){ lx, -hh + rimT, hd + 0.006f }, hingeX, hingeZ);
+        Vec3 b2TR = rotateAroundYFast((Vec3){ rx, -hh + rimT, hd + 0.006f }, hingeX, hingeZ);
+        Vec3 b2BR = rotateAroundYFast((Vec3){ rx, -hh,        hd + 0.006f }, hingeX, hingeZ);
+        Vec3 b2BL = rotateAroundYFast((Vec3){ lx, -hh,        hd + 0.006f }, hingeX, hingeZ);
+        pushFace(faces, &fCount, 108, b2TL, b2TR, b2BR, b2BL, colAcrylic, NULL, 0,0,0,0, 0, 1, frontZ + 0.006f, 0);
+        Vec3 bsTL = rotateAroundYFast((Vec3){ lx, -hh + 0.010f, hd + 0.007f }, hingeX, hingeZ);
+        Vec3 bsTR = rotateAroundYFast((Vec3){ rx, -hh + 0.010f, hd + 0.007f }, hingeX, hingeZ);
+        pushFace(faces, &fCount, 108, bsTL, bsTR, b2BR, b2BL, colAcrySpec, NULL, 0,0,0,0, 0, 1, frontZ + 0.007f, 0);
+
+        Vec3 rTL = rotateAroundYFast((Vec3){ rx - rimT,  hh - rimT, hd + 0.006f }, hingeX, hingeZ);
+        Vec3 rTR = rotateAroundYFast((Vec3){ rx,         hh - rimT, hd + 0.006f }, hingeX, hingeZ);
+        Vec3 rBR = rotateAroundYFast((Vec3){ rx,        -hh + rimT, hd + 0.006f }, hingeX, hingeZ);
+        Vec3 rBL = rotateAroundYFast((Vec3){ rx - rimT, -hh + rimT, hd + 0.006f }, hingeX, hingeZ);
+        pushFace(faces, &fCount, 108, rTL, rTR, rBR, rBL, colAcryEdge, NULL, 0,0,0,0, 0, 1, frontZ + 0.006f, 0);
+    }
+
+    /* 5. Inside of the Open Clear Crystal-Acrylic Front Door + Booklet behind 4 Sleek Clear Retainer Tabs */
+    if (isOpen) {
+        float inLidZ = pushFace(faces, &fCount, 108, fTR, fTL, fBL, fBR, colAcryGlass, NULL, 0,0,0,0, 0, 0, 0.0f, 0);
+        if (inLidZ > -900.0f && gOpenAnim > 0.16f) {
+            Vec3 itTL = rotateAroundYFast((Vec3){ lx, hh,        hd - 0.004f }, hingeX, hingeZ);
+            Vec3 itTR = rotateAroundYFast((Vec3){ rx, hh,        hd - 0.004f }, hingeX, hingeZ);
+            Vec3 itBR = rotateAroundYFast((Vec3){ rx, hh - rimT, hd - 0.004f }, hingeX, hingeZ);
+            Vec3 itBL = rotateAroundYFast((Vec3){ lx, hh - rimT, hd - 0.004f }, hingeX, hingeZ);
+            pushFace(faces, &fCount, 108, itTR, itTL, itBL, itBR, colAcryEdge, NULL, 0,0,0,0, 0, 1, inLidZ + 0.002f, 0);
+
+            Vec3 ibTL = rotateAroundYFast((Vec3){ lx, -hh + rimT, hd - 0.004f }, hingeX, hingeZ);
+            Vec3 ibTR = rotateAroundYFast((Vec3){ rx, -hh + rimT, hd - 0.004f }, hingeX, hingeZ);
+            Vec3 ibBR = rotateAroundYFast((Vec3){ rx, -hh,        hd - 0.004f }, hingeX, hingeZ);
+            Vec3 ibBL = rotateAroundYFast((Vec3){ lx, -hh,        hd - 0.004f }, hingeX, hingeZ);
+            pushFace(faces, &fCount, 108, ibTR, ibTL, ibBL, ibBR, colAcryEdge, NULL, 0,0,0,0, 0, 1, inLidZ + 0.002f, 0);
+
+            Vec3 irTL = rotateAroundYFast((Vec3){ rx - rimT,  hh - rimT, hd - 0.004f }, hingeX, hingeZ);
+            Vec3 irTR = rotateAroundYFast((Vec3){ rx,         hh - rimT, hd - 0.004f }, hingeX, hingeZ);
+            Vec3 irBR = rotateAroundYFast((Vec3){ rx,        -hh + rimT, hd - 0.004f }, hingeX, hingeZ);
+            Vec3 irBL = rotateAroundYFast((Vec3){ rx - rimT, -hh + rimT, hd - 0.004f }, hingeX, hingeZ);
+            pushFace(faces, &fCount, 108, irTR, irTL, irBL, irBR, colAcryEdge, NULL, 0,0,0,0, 0, 1, inLidZ + 0.002f, 0);
+
+            /* Square manual booklet visible inside the clear acrylic door */
+            Vec3 mnTL = rotateAroundYFast((Vec3){ lx + barW + ribW,  hh - rimT - 0.015f, hd - 0.010f }, hingeX, hingeZ);
+            Vec3 mnTR = rotateAroundYFast((Vec3){ rx - rimT - 0.02f, hh - rimT - 0.015f, hd - 0.010f }, hingeX, hingeZ);
+            Vec3 mnBR = rotateAroundYFast((Vec3){ rx - rimT - 0.02f,-hh + rimT + 0.015f, hd - 0.010f }, hingeX, hingeZ);
+            Vec3 mnBL = rotateAroundYFast((Vec3){ lx + barW + ribW, -hh + rimT + 0.015f, hd - 0.010f }, hingeX, hingeZ);
+            if (frontTex)
+                pushSubdivTexUV(faces, &fCount, 108, mnTR, mnTL, mnBL, mnBR, GS_SETREG_RGBAQ(0x72, 0x74, 0x78, 0x80, 0x00), frontTex,
+                                0.5f, 0.5f, (float)frontTex->Width - 0.5f, (float)frontTex->Height - 0.5f, 2, 2, inLidZ + 0.004f);
+
+            /* 4 Sleek molded clear acrylic retainer nibs along top & bottom inner rails */
+            float tabXs[2] = { lx + barW + 0.26f, rx - 0.26f };
+            float tabYs[2] = { hh - rimT - 0.022f, -hh + rimT + 0.022f };
+            for (int ti = 0; ti < 2; ti++) {
+                for (int tj = 0; tj < 2; tj++) {
+                    float tx = tabXs[ti], ty = tabYs[tj];
+                    Vec3 cTL = rotateAroundYFast((Vec3){ tx - 0.065f, ty + 0.016f, hd - 0.015f }, hingeX, hingeZ);
+                    Vec3 cTR = rotateAroundYFast((Vec3){ tx + 0.065f, ty + 0.016f, hd - 0.015f }, hingeX, hingeZ);
+                    Vec3 cBR = rotateAroundYFast((Vec3){ tx + 0.065f, ty - 0.016f, hd - 0.015f }, hingeX, hingeZ);
+                    Vec3 cBL = rotateAroundYFast((Vec3){ tx - 0.065f, ty - 0.016f, hd - 0.015f }, hingeX, hingeZ);
+                    pushFace(faces, &fCount, 108, cTR, cTL, cBL, cBR, colAcryTab, NULL, 0,0,0,0, 0, 1, inLidZ + 0.008f, 0);
+                }
+            }
+        }
+    }
+
+    /* 6. Optical PS1 CD centered DEAD-ON the 12-tooth starburst spindle! */
+    if (gOpenAnim > 0.16f && (innerTrayZ > -900.0f || gDiscPop > 0.05f)) {
+        GSTEXTURE *dTex = getDiscTex();
+        float discR = 0.57f;
+        /* Well center in texture is x=143/256 => world offset +0.090 from box center */
+        float cx3 = shiftX + 0.090f + gDiscPop * 0.18f;
+        float cy3 = 0.0f + gDiscPop * 0.22f;
+        float cz3 = -hd + 0.042f + gDiscPop * 0.64f;
+        float ang = (gDiscPop > 0.05f) ? gDiscSpin : 0.0f;
+        float cs = cosf(ang), sn = sinf(ang);
+        Vec3 lc[4] = { {-discR, discR, 0}, {discR, discR, 0}, {discR, -discR, 0}, {-discR, -discR, 0} };
+        Vec3 wv[4];
+        for (int k = 0; k < 4; k++) {
+            wv[k] = (Vec3){ cx3 + lc[k].x * cs - lc[k].y * sn, cy3 + lc[k].x * sn + lc[k].y * cs, cz3 };
+        }
+        int useSeatedZ = (gDiscPop <= 0.05f && innerTrayZ > -900.0f);
+        u64 discTint = (dTex == &gBakedDiscTex) ? GS_SETREG_RGBAQ(0x38, 0x3A, 0x44, 0x80, 0x00) : colWhite;
+        pushFace(faces, &fCount, 108, wv[0], wv[1], wv[2], wv[3],
+                 discTint, dTex, 0.5f, 0.5f, (float)dTex->Width - 0.5f, (float)dTex->Height - 0.5f,
+                 0, useSeatedZ, innerTrayZ + 0.010f, 0);
+    }
+
+    /* Fast insertion sort back-to-front */
+    for (int i = 1; i < fCount; i++) {
+        Face3D key = faces[i];
+        int j = i - 1;
+        while (j >= 0 && faces[j].sortZ > key.sortZ) {
+            faces[j + 1] = faces[j];
+            j--;
+        }
+        faces[j + 1] = key;
+    }
+
+    for (int i = 0; i < fCount; i++) {
+        Face3D *f = &faces[i];
+        if (f->tex) {
+            if (f->opaqueTex)
+                rmDrawTexQuad3DOpaque(f->tex, f->u0, f->v0, f->u1, f->v1,
+                                      f->p[0].x, f->p[0].y, f->p[1].x, f->p[1].y,
+                                      f->p[2].x, f->p[2].y, f->p[3].x, f->p[3].y, f->color);
+            else
+                rmDrawTexQuad3D(f->tex, f->u0, f->v0, f->u1, f->v1,
+                                f->p[0].x, f->p[0].y, f->p[1].x, f->p[1].y,
+                                f->p[2].x, f->p[2].y, f->p[3].x, f->p[3].y, f->color);
+        } else {
+            rmDrawColorQuad3D(f->p[0].x, f->p[0].y, f->p[1].x, f->p[1].y,
+                              f->p[2].x, f->p[2].y, f->p[3].x, f->p[3].y, f->color);
+        }
+    }
+}
+
 static void renderCase3D(float cx, float cy, float baseScale, float yaw, float pitch)
 {
+    if (gPlatformKind == 1) {
+        renderPs1JewelCase3D(cx, cy, baseScale, yaw, pitch);
+        return;
+    }
     float scale = baseScale * (gZoom > 0.1f ? gZoom : 1.0f);
     const float W = 1.35f, H = 1.90f, D = 0.18f;
     const float hw = W * 0.5f, hh = H * 0.5f, hd = D * 0.5f;
@@ -530,7 +1359,6 @@ static void renderCase3D(float cx, float cy, float baseScale, float yaw, float p
     u64 colDark  = kcRgba(14, 16, 20, 128);
     u64 colClip  = kcRgba(26, 28, 34, 128);
     u64 colClipHi= kcRgba(52, 56, 66, 128);
-    u64 colSheen = kcRgba(255, 255, 255, 16);
     u64 colWhite = kcTexWhite();
 
     Face3D faces[72];
@@ -549,13 +1377,17 @@ static void renderCase3D(float cx, float cy, float baseScale, float yaw, float p
     GSTEXTURE *frontTex = getFrontTex();
 
     float backZ = pushFace(faces, &fCount, 72, bTR, bTL, bBL, bBR, colShell, NULL, 0,0,0,0, 0, 0, 0.0f, 1);
-    if (backZ > -900.0f && gTexBack.loaded) {
-        Vec3 baTL = { -hw + shiftX + 0.01f,  hh - 0.035f, -hd - 0.004f };
-        Vec3 baTR = {  hw + shiftX - 0.025f, hh - 0.035f, -hd - 0.004f };
-        Vec3 baBR = {  hw + shiftX - 0.025f,-hh + 0.035f, -hd - 0.004f };
-        Vec3 baBL = { -hw + shiftX + 0.01f, -hh + 0.035f, -hd - 0.004f };
-        pushSubdivTexUV(faces, &fCount, 72, baTR, baTL, baBL, baBR, colWhite, &gTexBack.tex,
-                        0.5f, 0.5f, (float)gTexBack.tex.Width - 0.5f, (float)gTexBack.tex.Height - 0.5f, subCols, subRows, backZ + 0.004f);
+    if (backZ > -900.0f) {
+        GSTEXTURE *backArt = gTexBack.loaded ? &gTexBack.tex : (getBgTex() ? getBgTex() : frontTex);
+        if (backArt && backArt->Mem) {
+            u64 backTint = gTexBack.loaded ? colWhite : GS_SETREG_RGBAQ(0x3C, 0x40, 0x4A, 0x80, 0x00);
+            Vec3 baTL = { -hw + shiftX + 0.01f,  hh - 0.035f, -hd - 0.004f };
+            Vec3 baTR = {  hw + shiftX - 0.025f, hh - 0.035f, -hd - 0.004f };
+            Vec3 baBR = {  hw + shiftX - 0.025f,-hh + 0.035f, -hd - 0.004f };
+            Vec3 baBL = { -hw + shiftX + 0.01f, -hh + 0.035f, -hd - 0.004f };
+            pushSubdivTexUV(faces, &fCount, 72, baTR, baTL, baBL, baBR, backTint, backArt,
+                            0.5f, 0.5f, (float)backArt->Width - 0.5f, (float)backArt->Height - 0.5f, subCols, subRows, backZ + 0.004f);
+        }
     }
 
     float innerTrayZ = -999.0f;
@@ -609,14 +1441,6 @@ static void renderCase3D(float cx, float cy, float baseScale, float yaw, float p
         Vec3 faBL = lidDualHingeFast((Vec3){ -hw + shiftX + 0.01f, -hh + 0.035f, hd + 0.004f }, rx, rz, D);
         pushSubdivTexUV(faces, &fCount, 72, faTL, faTR, faBR, faBL, colWhite, frontTex,
                         0.5f, 0.5f, (float)frontTex->Width - 0.5f, (float)frontTex->Height - 0.5f, subCols, subRows, frontZ + 0.004f);
-
-        if (gPullAnim >= 0.99f) {
-            Vec3 gTL = lidDualHingeFast((Vec3){ -hw + shiftX + 0.01f,  hh - 0.035f, hd + 0.008f }, rx, rz, D);
-            Vec3 gTR = lidDualHingeFast((Vec3){  hw + shiftX - 0.025f, hh - 0.035f, hd + 0.008f }, rx, rz, D);
-            Vec3 gBR = lidDualHingeFast((Vec3){  hw + shiftX - 0.025f, hh - 0.55f,  hd + 0.008f }, rx, rz, D);
-            Vec3 gBL = lidDualHingeFast((Vec3){ -hw + shiftX + 0.01f,  hh - 0.25f,  hd + 0.008f }, rx, rz, D);
-            pushFace(faces, &fCount, 72, gTL, gTR, gBR, gBL, colSheen, NULL, 0,0,0,0, 0, 1, frontZ + 0.008f, 0);
-        }
     }
 
     /* Authentic 1:1 Inside Front Lid + Manual tucked UNDER the 2 molded black plastic clips */
@@ -728,6 +1552,66 @@ static void drawDiscSprite(GSTEXTURE *dTex, float cx, float cy, float r, float s
                     px[0], py[0], px[1], py[1], px[2], py[2], px[3], py[3], kcTexWhite());
 }
 
+static void populateGameMetadataFromMenuItem(struct menu_item *mItem)
+{
+    gGameId[0] = '\0';
+    gGameTitle[0] = '\0';
+    gPrefix[0] = '\0';
+    gPlatformKind = 0;
+
+    if (!mItem || !mItem->current)
+        return;
+
+    item_list_t *list = mItem->userdata;
+    submenu_list_t *cur = mItem->current;
+    const char *ttl = submenuItemGetText(&cur->item);
+    if (ttl)
+        snprintf(gGameTitle, sizeof(gGameTitle), "%s", ttl);
+    if (list) {
+        if (list->mode == POPS_MODE) gPlatformKind = 1;
+        else if (list->mode == APP_MODE) gPlatformKind = 2;
+        if (list->itemGetStartup) {
+            const char *sid = list->itemGetStartup(list, cur->item.id);
+            if (sid) snprintf(gGameId, sizeof(gGameId), "%s", sid);
+        }
+        if (list->mode == POPS_MODE) {
+            const char *ppfx = popsGetItemPrefix(cur->item.id);
+            if (ppfx) snprintf(gPrefix, sizeof(gPrefix), "%s", ppfx);
+        } else if (list->itemGetPrefix) {
+            char *pfx = list->itemGetPrefix(list);
+            if (pfx) snprintf(gPrefix, sizeof(gPrefix), "%s", pfx);
+        }
+    }
+}
+
+static void loadActiveBoxArt(menu_list_t *selectedMenu)
+{
+    kcPdfClose(&gPdf);
+    freeKcTex(&gTexFront);
+    freeKcTex(&gTexBack);
+    freeKcTex(&gTexSpine);
+    freeKcTex(&gTexDisc);
+    freeKcTex(&gTexBg);
+    gSharedCov = NULL;
+    gSharedBg = NULL;
+    gSharedDisc = NULL;
+
+    if (selectedMenu && selectedMenu->item)
+        populateGameMetadataFromMenuItem(selectedMenu->item);
+
+    modernUIGetSelectedArt(selectedMenu, &gSharedCov, &gSharedBg, &gSharedDisc);
+    if (!gSharedCov) {
+        char path[256];
+        if (findArtFile("COV", path, sizeof(path))) loadKcTexPot(&gTexFront, path, gPlatformKind == 1 ? 256 : 128, 256, 1);
+    }
+    gSpineTried = 0;
+    gBackTried = 0;
+    gDiscTried = 0;
+    gManualChecked = 0;
+    gHasManual = 0;
+    gPdfLoadingPending = 0;
+}
+
 void keepcaseBox3DOpen(menu_list_t *selectedMenu)
 {
     keepcaseBox3DClose();
@@ -738,33 +1622,7 @@ void keepcaseBox3DOpen(menu_list_t *selectedMenu)
     }
 
     gBoxMenu = selectedMenu;
-    gGameId[0] = '\0';
-    gGameTitle[0] = '\0';
-    gPrefix[0] = '\0';
-
-    if (selectedMenu && selectedMenu->item && selectedMenu->item->current) {
-        item_list_t *list = selectedMenu->item->userdata;
-        submenu_list_t *cur = selectedMenu->item->current;
-        const char *ttl = submenuItemGetText(&cur->item);
-        if (ttl) strncpy(gGameTitle, ttl, sizeof(gGameTitle) - 1);
-        if (list && list->itemGetStartup) {
-            const char *sid = list->itemGetStartup(list, cur->item.id);
-            if (sid) strncpy(gGameId, sid, sizeof(gGameId) - 1);
-        }
-        if (list && list->itemGetPrefix) {
-            char *pfx = list->itemGetPrefix(list);
-            if (pfx) strncpy(gPrefix, pfx, sizeof(gPrefix) - 1);
-        }
-    }
-
-    /* Reuse OPL's already-decoded COV, BG, ICO textures -> ZERO USB I/O & ZERO extra VRAM! */
-    modernUIGetSelectedArt(selectedMenu, &gSharedCov, &gSharedBg, &gSharedDisc);
-    if (!gSharedCov) {
-        char path[256];
-        if (findArtFile("COV", path, sizeof(path))) loadKcTexPot(&gTexFront, path, 128, 256, 1);
-    }
-    gSpineTried = 0;
-    gBackTried = 0;
+    loadActiveBoxArt(selectedMenu);
 
     gMode = KC_MODE_BOX;
     gActionIdx = 0; /* Jogar focused first on the left */
@@ -783,6 +1641,41 @@ void keepcaseBox3DOpen(menu_list_t *selectedMenu)
     gToastTimer = 0;
 }
 
+void keepcaseBox3DBeginDirectLaunchItem(struct menu_item *curMenu)
+{
+    if (gLaunchingOverlay)
+        return;
+    initStaticBakedTextures();
+    if (gUiFont < 0) {
+        gUiFont = fntLoadFile(NULL, 15);
+        if (gUiFont < 0) gUiFont = FNT_DEFAULT;
+    }
+    freeKcTex(&gTexFront);
+    freeKcTex(&gTexDisc);
+    freeKcTex(&gTexBg);
+    gSharedCov = NULL;
+    gSharedBg = NULL;
+    gSharedDisc = NULL;
+
+    populateGameMetadataFromMenuItem(curMenu);
+    menu_list_t tmpNode = { curMenu, NULL, NULL };
+    modernUIGetSelectedArt(&tmpNode, &gSharedCov, &gSharedBg, &gSharedDisc);
+    char path[256];
+    if (!gSharedCov && findArtFile("COV", path, sizeof(path)))
+        loadKcTexPot(&gTexFront, path, 128, 256, 1);
+    if (!gSharedDisc && findArtFile("ICO", path, sizeof(path)))
+        loadKcTexPot(&gTexDisc, path, 256, 256, 0);
+    gLaunchingOverlay = 1;
+}
+
+void keepcaseBox3DEndDirectLaunch(void)
+{
+    if (gLaunchingOverlay) {
+        gLaunchingOverlay = 0;
+        keepcaseBox3DClose();
+    }
+}
+
 void keepcaseBox3DClose(void)
 {
     kcPdfClose(&gPdf);
@@ -797,6 +1690,10 @@ void keepcaseBox3DClose(void)
     gBoxMenu = NULL;
     gSpineTried = 1;
     gBackTried = 1;
+    gDiscTried = 1;
+    gManualChecked = 1;
+    gHasManual = 0;
+    gPdfLoadingPending = 0;
 }
 
 int keepcaseBox3DIsLaunching(void)
@@ -820,6 +1717,8 @@ void keepcaseBox3DRenderLoading(void)
     if (bgTex) {
         rmDrawTexQuad3DOpaque(bgTex, 0.5f, 0.5f, (float)bgTex->Width - 0.5f, (float)bgTex->Height - 0.5f,
                               0.0f, 0.0f, 640.0f, 0.0f, 640.0f, 480.0f, 0.0f, 480.0f, GS_SETREG_RGBAQ(0x28, 0x2A, 0x30, 0x80, 0x00));
+    } else {
+        rmDrawRect(0, 0, 640, 480, kcRgba(5, 6, 8, 128));
     }
 
     /* Centered Ouroboros Launch Card (464x192, rounded OLED panel) */
@@ -845,7 +1744,12 @@ void keepcaseBox3DRenderLoading(void)
     int tx = cx + 162;
     int tw = cw - 182;
     int pt = kcIsPt();
-    modernUILabel(gUiFont, tx, cy + 44, tw, pt ? "PLAYSTATION 2  ·  INICIANDO" : "PLAYSTATION 2  ·  LAUNCHING", inkAcc);
+    const char *platHdr = (gPlatformKind == 1)
+        ? (pt ? "PLAYSTATION 1  ·  INICIANDO" : "PLAYSTATION 1  ·  LAUNCHING")
+        : (gPlatformKind == 2)
+            ? (pt ? "APLICATIVO  ·  INICIANDO" : "APPLICATION  ·  LAUNCHING")
+            : (pt ? "PLAYSTATION 2  ·  INICIANDO" : "PLAYSTATION 2  ·  LAUNCHING");
+    modernUILabel(gUiFont, tx, cy + 44, tw, platHdr, inkAcc);
     modernUILabel(gUiFont, tx, cy + 70, tw, gGameTitle[0] ? gGameTitle : "PlayStation 2", inkW);
     if (gGameId[0]) {
         modernUILabel(gUiFont, tx, cy + 94, tw, gGameId, inkM);
@@ -897,24 +1801,36 @@ void keepcaseBox3DHandleInput(void)
 
     if (gMode == KC_MODE_MANUAL) {
         if (getKeyOn(btnBack)) {
+            kcSaveBookmark(gGameId, gPdf.currentPage);
             kcPdfClose(&gPdf);
             gMode = KC_MODE_BOX;
             sfxPlay(SFX_CANCEL);
             return;
         }
-        int prevPg = getKeyOn(KEY_L1) || (gPdf.targetZoom <= 1.05f && getKey(KEY_LEFT));
-        int nextPg = getKeyOn(KEY_R1) || (gPdf.targetZoom <= 1.05f && getKey(KEY_RIGHT));
-        if (prevPg && gPdf.currentPage > 0) {
-            kcPdfLoadPage(&gPdf, gPdf.currentPage - 1);
-            gPdf.panX = 0.0f; gPdf.panY = 0.0f;
-            sfxPlay(SFX_CURSOR);
-        } else if (nextPg && gPdf.currentPage + 1 < gPdf.pageCount) {
-            kcPdfLoadPage(&gPdf, gPdf.currentPage + 1);
+        int unzoomed = (gPdf.targetZoom <= 1.05f);
+        int prevPg = getKeyOn(KEY_L1) || (unzoomed && getKey(KEY_LEFT));
+        int nextPg = getKeyOn(KEY_R1) || (unzoomed && getKey(KEY_RIGHT));
+        int jumpBack = unzoomed && getKeyOn(KEY_UP);
+        int jumpFwd  = unzoomed && getKeyOn(KEY_DOWN);
+        int jumpCover = getKeyOn(KEY_TRIANGLE);
+
+        int targetPg = -1;
+        if (prevPg && gPdf.currentPage > 0) targetPg = gPdf.currentPage - 1;
+        else if (nextPg && gPdf.currentPage + 1 < gPdf.pageCount) targetPg = gPdf.currentPage + 1;
+        else if (jumpBack && gPdf.currentPage > 0) targetPg = (gPdf.currentPage >= 5) ? (gPdf.currentPage - 5) : 0;
+        else if (jumpFwd && gPdf.currentPage + 1 < gPdf.pageCount) {
+            targetPg = gPdf.currentPage + 5;
+            if (targetPg >= gPdf.pageCount) targetPg = gPdf.pageCount - 1;
+        } else if (jumpCover && gPdf.currentPage != 0) targetPg = 0;
+
+        if (targetPg >= 0 && targetPg != gPdf.currentPage) {
+            kcPdfLoadPage(&gPdf, targetPg);
+            kcSaveBookmark(gGameId, gPdf.currentPage);
             gPdf.panX = 0.0f; gPdf.panY = 0.0f;
             sfxPlay(SFX_CURSOR);
         }
-        if (getKeyPressed(KEY_R2)) gPdf.targetZoom += 0.035f;
-        if (getKeyPressed(KEY_L2)) gPdf.targetZoom -= 0.035f;
+        if (getKeyPressed(KEY_R2)) { gPdf.targetZoom += 0.035f; }
+        if (getKeyPressed(KEY_L2)) { gPdf.targetZoom -= 0.035f; }
         if (getKeyOn(KEY_SQUARE)) {
             gPdf.targetZoom = 1.0f;
             gPdf.panX = 0.0f; gPdf.panY = 0.0f;
@@ -925,11 +1841,15 @@ void keepcaseBox3DHandleInput(void)
         gPdf.zoom += (gPdf.targetZoom - gPdf.zoom) * 0.20f;
 
         if (gPdf.zoom > 1.02f) {
+            float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+            padGetAnalogs(&lx, &ly, &rx, &ry);
             float spd = 6.0f * gPdf.zoom;
             if (getKeyPressed(KEY_LEFT))  gPdf.panX -= spd;
             if (getKeyPressed(KEY_RIGHT)) gPdf.panX += spd;
             if (getKeyPressed(KEY_UP))    gPdf.panY -= spd;
             if (getKeyPressed(KEY_DOWN))  gPdf.panY += spd;
+            gPdf.panX += (lx + rx) * spd * 1.15f;
+            gPdf.panY += (ly + ry) * spd * 1.15f;
             float maxX = 160.0f * (gPdf.zoom - 1.0f);
             float maxY = 180.0f * (gPdf.zoom - 1.0f);
             if (gPdf.panX < -maxX) gPdf.panX = -maxX;
@@ -941,6 +1861,34 @@ void keepcaseBox3DHandleInput(void)
             gPdf.panY *= 0.8f;
         }
         return;
+    }
+
+    /* 1-frame deferred PDF open so "Opening PDF manual..." renders cleanly before USB/SMB I/O */
+    if (gPdfLoadingPending) {
+        gPdfLoadingPending = 0;
+        char pdfPath[256];
+        int savedPg = kcGetBookmark(gGameId);
+        if (findManualFile(pdfPath, sizeof(pdfPath)) && kcPdfOpen(&gPdf, pdfPath)) {
+            if (savedPg >= gPdf.pageCount) savedPg = 0;
+            if (kcPdfLoadPage(&gPdf, savedPg)) {
+                gMode = KC_MODE_MANUAL;
+                sfxPlay(SFX_CONFIRM);
+                return;
+            }
+        }
+        showToast(gPdf.statusMsg[0] ? gPdf.statusMsg : (kcIsPt() ? "Manual _MANUAL.pdf não encontrado em ART/" : "Manual _MANUAL.pdf not found in ART/"), 150);
+        sfxPlay(SFX_CANCEL);
+        return;
+    }
+
+    /* Keep shared Cover/BG pointers fresh & demandedFrame alive every frame so switching games
+     * in 3D mode immediately updates _BG/_COV without texcache canceling the async request! */
+    if (gBoxMenu && !gClosing) {
+        GSTEXTURE *freshCov = NULL, *freshBg = NULL, *freshDisc = NULL;
+        modernUIGetSelectedArt(gBoxMenu, &freshCov, &freshBg, &freshDisc);
+        gSharedCov = freshCov;
+        gSharedBg  = freshBg;
+        if (freshDisc) gSharedDisc = freshDisc;
     }
 
     /* Lazy-load spine/back ONLY after pull-out settles (zero I/O during animation!) */
@@ -994,6 +1942,39 @@ void keepcaseBox3DHandleInput(void)
         if (!leftStickActive) {
             if (getKey(KEY_LEFT))  { gActionIdx = (gActionIdx + 3) % 4; sfxPlay(SFX_CURSOR); }
             if (getKey(KEY_RIGHT)) { gActionIdx = (gActionIdx + 1) % 4; sfxPlay(SFX_CURSOR); }
+            /* D-Pad Up/Down flips directly through games on the shelf without leaving 3D mode! */
+            int stepGame = getKey(KEY_UP) ? -1 : (getKey(KEY_DOWN) ? 1 : 0);
+            if (stepGame && gBoxMenu && gBoxMenu->item && gBoxMenu->item->current) {
+                submenu_list_t *cur = gBoxMenu->item->current;
+                submenu_list_t *nxt = NULL;
+                if (stepGame < 0) {
+                    if (cur->prev) nxt = cur->prev;
+                    else { nxt = cur; while (nxt->next) nxt = nxt->next; }
+                } else {
+                    if (cur->next) nxt = cur->next;
+                    else nxt = gBoxMenu->item->submenu;
+                }
+                if (nxt && nxt != cur) {
+                    gBoxMenu->item->current = nxt;
+                    gBoxMenu->item->pagestart = nxt;
+                    gIsOpen = 0; gDiscOut = 0; gOpenAnim = 0.0f; gDiscPop = 0.0f;
+                    loadActiveBoxArt(gBoxMenu);
+                    gYaw = (stepGame > 0) ? 0.22f : 0.62f;
+                    gTargetYaw = 0.44f;
+                    gTargetPitch = 0.06f;
+                    sfxPlay(SFX_CURSOR);
+                }
+            }
+        }
+        if (getKeyOn(KEY_L1)) {
+            gAutoRot = 0;
+            gTargetYaw -= M_PI * 0.5f;
+            sfxPlay(SFX_CURSOR);
+        }
+        if (getKeyOn(KEY_R1)) {
+            gAutoRot = 0;
+            gTargetYaw += M_PI * 0.5f;
+            sfxPlay(SFX_CURSOR);
         }
         if (getKeyOn(KEY_SQUARE)) { gAutoRot = !gAutoRot; sfxPlay(SFX_CURSOR); }
         if (getKeyOn(KEY_TRIANGLE)) {
@@ -1023,14 +2004,8 @@ void keepcaseBox3DHandleInput(void)
                 gDiscOut = !gDiscOut;
                 sfxPlay(SFX_TRANSITION);
             } else if (gActionIdx == 3) {
-                char pdfPath[256];
-                if (findManualFile(pdfPath, sizeof(pdfPath)) && kcPdfOpen(&gPdf, pdfPath) && kcPdfLoadPage(&gPdf, 0)) {
-                    gMode = KC_MODE_MANUAL;
-                    sfxPlay(SFX_CONFIRM);
-                } else {
-                    showToast(gPdf.statusMsg[0] ? gPdf.statusMsg : (kcIsPt() ? "Manual _MANUAL.pdf nao encontrado em ART/" : "Manual _MANUAL.pdf not found in ART/"), 150);
-                    sfxPlay(SFX_CANCEL);
-                }
+                gPdfLoadingPending = 1;
+                sfxPlay(SFX_CURSOR);
             }
         }
 
@@ -1093,9 +2068,14 @@ void keepcaseBox3DRender(void)
 
         rmDrawRect(0, 438, 640, 42, kcRgba(10, 11, 14, 126));
         rmDrawRect(0, 438, 640, 1, kcRgba(38, 44, 56, 128));
-        modernUILabel(gUiFont, 18, 451, 340, pt ? "L1/R1 Pagina   ·   L2/R2 Zoom   ·   D-Pad Mover" : "L1/R1 Page   ·   L2/R2 Zoom   ·   D-Pad Pan", inkM);
-        drawIconLabel(SQUARE_ICON, 392, 450, "100%", inkW);
-        drawIconLabel(backIcon,    498, 450, pt ? "Voltar" : "Back", inkW);
+        modernUILabel(gUiFont, 16, 451, 316,
+                      (gPdf.zoom > 1.05f)
+                          ? (pt ? "L1/R1 Pág  ·  L2/R2 Zoom  ·  D-Pad Mover" : "L1/R1 Page  ·  L2/R2 Zoom  ·  D-Pad Pan")
+                          : (pt ? "L1/R1 Pág  ·  Cima/Baixo ±5  ·  L2/R2 Zoom" : "L1/R1 Page  ·  Up/Down ±5  ·  L2/R2 Zoom"),
+                      inkM);
+        drawIconLabel(TRIANGLE_ICON, 336, 450, pt ? "Capa" : "Cover", inkW);
+        drawIconLabel(SQUARE_ICON,   424, 450, "100%", inkW);
+        drawIconLabel(backIcon,      514, 450, pt ? "Voltar" : "Back", inkW);
         return;
     }
 
@@ -1105,6 +2085,8 @@ void keepcaseBox3DRender(void)
         if (bgTex) {
             rmDrawTexQuad3DOpaque(bgTex, 0.5f, 0.5f, (float)bgTex->Width - 0.5f, (float)bgTex->Height - 0.5f,
                                   0.0f, 0.0f, 640.0f, 0.0f, 640.0f, 480.0f, 0.0f, 480.0f, GS_SETREG_RGBAQ(0x28, 0x2A, 0x30, 0x80, 0x00));
+        } else {
+            rmDrawRect(0, 0, 640, 480, kcRgba(5, 6, 8, 128));
         }
 
         if (gInsertAnim < 0.60f) {
@@ -1137,9 +2119,11 @@ void keepcaseBox3DRender(void)
     } else if (bgTex) {
         rmDrawTexQuad3DOpaque(bgTex, 0.5f, 0.5f, (float)bgTex->Width - 0.5f, (float)bgTex->Height - 0.5f,
                               0.0f, 0.0f, 640.0f, 0.0f, 640.0f, 480.0f, 0.0f, 480.0f, GS_SETREG_RGBAQ(0x28, 0x2A, 0x30, 0x80, 0x00));
+    } else {
+        rmDrawRect(0, 0, 640, 480, kcRgba(5, 6, 8, 128));
     }
 
-    float startCx = 104.0f + (float)rmWideScale(204) * 0.5f;
+    float startCx = 104.0f + (float)rmWideScale(gPlatformKind == 1 ? 216 : 204) * 0.5f;
     float startCy = 255.0f;
     float curCx = startCx + (320.0f - startCx) * ease;
     float curCy = startCy + (222.0f - startCy) * ease;
@@ -1151,9 +2135,11 @@ void keepcaseBox3DRender(void)
         rmDrawRect(0, 0, 640, 44, kcRgba(10, 11, 14, 128));
         rmDrawRect(0, 44, 640, 1, kcRgba(38, 44, 56, 128));
 
-        char zInfo[64];
-        snprintf(zInfo, sizeof(zInfo), "%s  ·  L2/R2: Zoom %d%%", pt ? "Analogico: Girar" : "Analog: Rotate", (int)(gZoom * 100.0f + 0.5f));
-        modernUILabel(gUiFont, 18, 13, 305, zInfo, inkW);
+        char zInfo[96];
+        snprintf(zInfo, sizeof(zInfo), "%s  ·  %s",
+                 pt ? "Analógico: Girar  ·  L2/R2: Zoom" : "Analog: Rotate  ·  L2/R2: Zoom",
+                 gGameTitle[0] ? gGameTitle : "");
+        modernUILabel(gUiFont, 18, 13, 318, zInfo, inkW);
 
         drawIconLabel(SQUARE_ICON,   346, 12, "Auto",   inkW);
         drawIconLabel(TRIANGLE_ICON, 434, 12, "Reset",  inkW);
@@ -1181,13 +2167,25 @@ void keepcaseBox3DRender(void)
                 modernUILabel(gUiFont, bx + 22, dockY + 9, widths[i] - 24, labels[i], inkW);
             } else {
                 modernUIRow(bx, dockY, widths[i], 34, foc, 0);
-                modernUILabel(gUiFont, bx + 14, dockY + 9, widths[i] - 18, labels[i], foc ? inkW : inkM);
+                u64 lblCol = foc ? inkW : inkM;
+                if (i == 3 && gManualChecked && !gHasManual)
+                    lblCol = foc ? kcRgba(92, 96, 106, 128) : kcRgba(56, 60, 70, 128);
+                int textPad = 14;
+                if (i == 3 && gManualChecked && gHasManual) {
+                    modernUIRoundedRect(bx + 10, dockY + 14, 6, 6, 3, modernUIAccentColor(0));
+                    textPad = 21;
+                }
+                modernUILabel(gUiFont, bx + textPad, dockY + 9, widths[i] - textPad - 4, labels[i], lblCol);
             }
             bx += widths[i] + 10;
         }
     }
 
-    if (gToastTimer > 0) {
+    if (gPdfLoadingPending) {
+        modernUIPanel(160, 206, 320, 68);
+        modernUIRoundedRect(160, 214, 3, 52, 1, modernUIAccentColor(0));
+        modernUILabel(gUiFont, 184, 230, 276, pt ? "Abrindo manual PDF..." : "Opening PDF manual...", inkW);
+    } else if (gToastTimer > 0) {
         modernUIPanel(90, 52, 460, 32);
         modernUILabel(gUiFont, 108, 60, 424, gToast, modernUIAccentColor(2));
     }

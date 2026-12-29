@@ -22,7 +22,7 @@ char *_l(unsigned int id)
 
 static void lngFreeFromFile(char **lang_strs)
 {
-    if (guiLangID == 0)
+    if (guiLangID <= 1)
         return;
 
     int strId = 0;
@@ -136,18 +136,18 @@ static void lngRebuildLangNames(void)
     if (guiLangNames)
         free(guiLangNames);
 
-    // build the languages name list
-    guiLangNames = (char **)malloc((nLanguages + 2) * sizeof(char **));
+    // build the languages name list (0 = English internal, 1 = Portuguese BR internal)
+    guiLangNames = (char **)malloc((nLanguages + 3) * sizeof(char *));
 
-    // add default internal (english)
     guiLangNames[0] = internalEnglish[0];
+    guiLangNames[1] = internalPortugueseBR[0];
 
     int i = 0;
     for (; i < nLanguages; i++) {
-        guiLangNames[i + 1] = languages[i].name;
+        guiLangNames[i + 2] = languages[i].name;
     }
 
-    guiLangNames[nLanguages + 1] = NULL;
+    guiLangNames[nLanguages + 2] = NULL;
 }
 
 int lngAddLanguages(char *path, const char *separator, int mode)
@@ -193,9 +193,20 @@ int lngSetGuiValue(int langID)
 {
     if (langID != -1) {
         if (guiLangID != langID) {
+            int prevLang = guiLangID;
             bgmMute();
-            if (langID != 0) {
-                language_t *currLang = &languages[langID - 1];
+            if (langID == 1) {
+                lngFreeFromFile(lang_strs);
+                lang_strs = internalPortugueseBR;
+                guiLangID = 1;
+                if (prevLang >= 2)
+                    fntLoadDefault(NULL);
+                thmSetGuiValue(thmGetGuiValue(), 1);
+                bgmUnMute();
+                return 1;
+            }
+            if (langID >= 2 && (langID - 2) < nLanguages) {
+                language_t *currLang = &languages[langID - 2];
                 if (lngLoadFromFile(currLang->filePath, currLang->name)) {
                     guiLangID = langID;
                     thmSetGuiValue(thmGetGuiValue(), 1);
@@ -203,12 +214,15 @@ int lngSetGuiValue(int langID)
                     return 1;
                 }
             }
+            lngFreeFromFile(lang_strs);
             lang_strs = internalEnglish;
             guiLangID = 0;
-            // lang switched back to internalEnglish, reload default font
-            fntLoadDefault(NULL);
+            // lang switched back to internalEnglish, reload default font if coming from external
+            if (prevLang >= 2)
+                fntLoadDefault(NULL);
             thmSetGuiValue(thmGetGuiValue(), 1);
             bgmUnMute();
+            return 1;
         }
     }
     return 0;
@@ -222,10 +236,15 @@ int lngGetGuiValue(void)
 int lngFindGuiID(const char *lang)
 {
     if (lang) {
+        if (strcasecmp(lang, internalPortugueseBR[0]) == 0 ||
+            strcasecmp(lang, "Portuguese_BR") == 0 ||
+            strcasecmp(lang, "Portuguese Brazil") == 0 ||
+            strcasecmp(lang, "Portugues (Brasil)") == 0)
+            return 1;
         int i = 0;
         for (; i < nLanguages; i++) {
             if (strcasecmp(languages[i].name, lang) == 0)
-                return i + 1; // shift for Gui id
+                return i + 2; // shift for built-in English (0) and Portuguese BR (1)
         }
     }
     return 0;
@@ -238,8 +257,8 @@ char **lngGetGuiList(void)
 
 char *lngGetFilePath(int langID)
 {
-    language_t *currLang = &languages[langID - 1];
-    char *path = currLang->filePath;
-
-    return path;
+    if (langID < 2 || (langID - 2) >= nLanguages)
+        return "";
+    language_t *currLang = &languages[langID - 2];
+    return currLang->filePath;
 }

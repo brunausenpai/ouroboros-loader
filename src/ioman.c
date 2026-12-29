@@ -194,7 +194,9 @@ void ioInit(void)
     gIOThread.gp_reg = &_gp;
     gIOThread.func = &ioWorkerThread;
     gIOThread.stack = thread_stack;
-    gIOThread.initial_priority = 30;
+    /* Priority 33 (lower than 60 FPS GUI main thread at 31, higher than BGM at 64):
+     * Art PNG/JPG decode runs at 100% speed during VSync wait and NEVER preempts rendering! */
+    gIOThread.initial_priority = 33;
 
     isIORunning = 1;
     gIOThreadId = CreateThread(&gIOThread);

@@ -102,6 +102,7 @@ enum INTERNAL_TEXTURE {
 #define ERR_BAD_DIMENSION -5
 #define ERR_MISSING_ALPHA -6
 #define ERR_BAD_DEPTH     -7
+#define ERR_NO_MEM        -8
 
 int texLookupInternalTexId(const char *name);
 int texLoadInternal(GSTEXTURE *texture, int texId);

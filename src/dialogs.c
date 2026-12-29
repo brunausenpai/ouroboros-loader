@@ -244,6 +244,11 @@ struct UIItem diaConfig[] = {
     {UI_ENUM, CFG_APPMODE, 1, 1, -1, 0, 0, {.intvalue = {0, 0}}},
     {UI_BREAK},
 
+    {UI_LABEL, CFG_POPSMODE_LBL, 1, 1, -1, -40, 0, {.label = {"PS1 Games (POPS)", -1}}},
+    {UI_SPACER},
+    {UI_ENUM, CFG_POPSMODE, 1, 1, -1, 0, 0, {.intvalue = {0, 0}}},
+    {UI_BREAK},
+
     {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_DEFDEVICE}}},
     {UI_SPACER},
     {UI_ENUM, CFG_DEFDEVICE, 1, 1, -1, 0, 0, {.intvalue = {0, 0}}},
@@ -304,7 +309,7 @@ struct UIItem diaUIConfig[] = {
     {UI_BOOL, UICFG_NOTIFICATIONS, 1, 1, -1, 0, 0, {.intvalue = {0, 0}}},
     {UI_SPLITTER},
 
-    {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {"Interface Color", -1}}},
+    {UI_LABEL, UICFG_MODERN_ACCENT_LBL, 1, 1, -1, -40, 0, {.label = {"Interface Color", -1}}},
     {UI_SPACER},
     {UI_ENUM, UICFG_MODERN_ACCENT, 1, 1, -1, 0, 0, {.intvalue = {0, 0}}},
     {UI_BREAK},
@@ -420,6 +425,8 @@ struct UIItem diaVMCConfig[] = {
     {UI_SPACER},
     {UI_BUTTON, COMPAT_VMC2_ACTION, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
     {UI_BREAK},
+    {UI_BUTTON, COMPAT_VMC_AUTO8, 1, 1, -1, 0, 0, {.label = {"Auto-Create VMC (8 MB)", -1}}},
+    {UI_BREAK},
 
     // buttons
     {UI_OK, 0, 1, 1, -1, 0, 0, {.label = {NULL, _STR_OK}}},
@@ -527,6 +534,11 @@ struct UIItem diaCheatConfig[] = {
     {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_CHEATMODE}}},
     {UI_SPACER},
     {UI_ENUM, CHTCFG_CHEATMODE, 1, 1, _STR_HINT_CHEATMODE, 0, 0, {.intvalue = {0, 0}}},
+    {UI_BREAK},
+
+    {UI_LABEL, CHTCFG_STATUS_LBL, 1, 1, -1, -40, 0, {.label = {"CHT", -1}}},
+    {UI_SPACER},
+    {UI_LABEL, CHTCFG_STATUS, 1, 1, -1, 0, 0, {.label = {"", -1}}},
     {UI_BREAK},
 
     // buttons
@@ -839,67 +851,39 @@ struct UIItem diaPadMacroConfig[] = {
     {UI_TERMINATOR}};
 #endif
 
-// About Menu
+// About Menu — Official Ouroboros Loader Identity & Credits
 struct UIItem diaAbout[] = {
     {UI_LABEL, ABOUT_TITLE, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
     {UI_SPLITTER},
 
-    // Coders
-    {UI_LABEL, 0, 1, 1, -1, 0, 0, {.label = {NULL, _STR_DEVS}}},
+    {UI_LABEL, ABOUT_SUBTITLE, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
+    {UI_BREAK},
     {UI_BREAK},
 
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"BatRastard - belek666 - crazyc - dlanor - doctorxyz", -1}}},
-    {UI_BREAK},
-
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"hominem.te.esse - ifcaro - izdubar - jimmikaelkael - KrahJohlito", -1}}},
-    {UI_BREAK},
-
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"kr_ps2 - Maximus32 - misfire - Polo35 - reprep - SP193 - volca", -1}}},
-    {UI_BREAK},
-
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"... and the anonymous ...", -1}}},
-    {UI_BREAK},
-
-    {UI_BREAK},
-
-    // Quality Assurance
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {NULL, _STR_QANDA}}},
-    {UI_BREAK},
-
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"algol - Berion - El_Patas - EP - gledson999 - jolek - lee4", -1}}},
-    {UI_BREAK},
-
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"LocalH - RandQalan - ShaolinAssassin - yoshi314 - zero35", -1}}},
-    {UI_BREAK},
-
-    {UI_BREAK},
-
-    // Network update
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {NULL, _STR_NET_UPDATE}}},
-    {UI_BREAK},
-
-    {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"icyson55", -1}}},
-    {UI_BREAK},
-
-    // Build Options
-    {UI_BREAK},
-    {UI_LABEL, 0, 1, 1, -1, 0, 0, {.label = {NULL, _STR_BUILD_DETAILS}}},
+    {UI_LABEL, 0, 1, 1, -1, -36, 0, {.label = {NULL, _STR_BUILD_DETAILS}}},
     {UI_SPACER},
     {UI_LABEL, ABOUT_BUILD_DETAILS, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
     {UI_BREAK},
 
-    // Support details
-    {UI_BREAK},
-    {UI_LABEL, 0, 1, 1, -1, 0, 0, {.label = {NULL, _STR_FORUM_DETAILS}}},
+    {UI_LABEL, ABOUT_CONFIG_DIR_LBL, 1, 1, -1, -36, 0, {.label = {"Config / Video", -1}}},
     {UI_SPACER},
-    {UI_LABEL, 0, 1, 1, -1, 0, 0, {.label = {"psx-place.com", -1}}},
+    {UI_LABEL, ABOUT_CONFIG_DIR, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
+    {UI_BREAK},
+
+    {UI_LABEL, ABOUT_COMPANION_LBL, 1, 1, -1, -36, 0, {.label = {"Ouroboros Manager", -1}}},
+    {UI_SPACER},
+    {UI_LABEL, ABOUT_COMPANION, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
+    {UI_SPLITTER},
+
+    {UI_LABEL, 0, 1, 1, -1, 0, 0, {.label = {NULL, _STR_DEVS}}},
+    {UI_BREAK},
+    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"brunausenpai — Ouroboros Loader & Ouroboros Manager", -1}}},
+    {UI_BREAK},
+    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"Open PS2 Loader Team (ps2homebrew) — Core Loader, BDM, SMB, HDD, GSM, VMC, PADEMU", -1}}},
+    {UI_BREAK},
+    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"PS2DEV Team — PS2SDK & gsKit  ·  libpng · libjpeg · zlib · FreeType", -1}}},
+    {UI_BREAK},
+    {UI_LABEL, 0, 1, 1, -1, 0, 15, {.label = {"github.com/brunausenpai/ouroboros-loader", -1}}},
     {UI_BREAK},
 
     // buttons
@@ -1004,6 +988,10 @@ struct UIItem diaControllerConfig[] = {
 #ifdef PADEMU
     {UI_BUTTON, USB_PLAYERS_BUTTON, 1, 1, -1, 0, 0, {.label = {"Players", -1}}},
     {UI_BREAK},
+    {UI_BUTTON, PADEMU_GLOBAL_BUTTON, 1, 1, -1, 0, 0, {.label = {NULL, _STR_PADEMU_SETTINGS}}},
+    {UI_BREAK},
+    {UI_BUTTON, PADMACRO_GLOBAL_BUTTON, 1, 1, -1, 0, 0, {.label = {NULL, _STR_PADMACRO_SETTINGS}}},
+    {UI_SPLITTER},
 #endif
     {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_SCROLLING}}},
     {UI_SPACER},

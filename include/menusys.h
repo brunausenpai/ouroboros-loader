@@ -4,6 +4,9 @@
 #include "include/config.h"
 #include "include/dia.h"
 
+struct UIItem;
+struct _item_list_t;
+
 /// a single submenu item
 typedef struct submenu_item
 {
@@ -94,6 +97,7 @@ submenu_list_t *submenuAppendItem(submenu_list_t **submenu, int icon_id, char *t
 void submenuRemoveItem(submenu_list_t **submenu, int id);
 void submenuDestroy(submenu_list_t **submenu);
 void submenuSort(submenu_list_t **submenu);
+void submenuSortEx(submenu_list_t **submenu, struct _item_list_t *support);
 
 char *submenuItemGetText(submenu_item_t *it);
 char *menuItemGetText(menu_item_t *it);

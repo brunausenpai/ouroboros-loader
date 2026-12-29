@@ -271,6 +271,111 @@ void modernUICategories(const char *title, const char *subtitle, submenu_list_t 
     }
     if (start > 0) modernUILabel(barFont, 622, topY, 12, "^", textTint(accentColor()));
     if (start + maxVis < total) modernUILabel(barFont, 622, topY + maxVis * 48 - 18, 12, "v", textTint(accentColor()));
+
+    /* Live SMB Step-by-Step Network Diagnostics Card on the Network tab (group == 3) */
+    if (!game && group == 3) {
+        int cardY = topY + slide + total * 48 + 8;
+        if (cardY + 114 <= 434) {
+            int pt = categoryPortuguese();
+            int smbOk = (gNetworkStartup == 0);
+            int smbDisabled = (gETHStartMode == START_MODE_DISABLED);
+            u64 stCol = smbOk ? rgba(48, 204, 114, 128) : rgba(224, 68, 72, 128);
+            modernUIPanel(24, cardY, 592, 112);
+            solid(24, cardY + 10, 3, 92, stCol);
+
+            modernUILabel(barFont, 40, cardY + 10, 220, pt ? "DIAGNÓSTICO DE REDE / SMB" : "NETWORK / SMB DIAGNOSTICS", textTint(mutedInkColor()));
+
+            char stTxt[64];
+            if (smbOk)
+                snprintf(stTxt, sizeof(stTxt), "%s", pt ? "Conectado" : "Connected");
+            else if (smbDisabled)
+                snprintf(stTxt, sizeof(stTxt), "%s", pt ? "SMB desativado" : "SMB disabled");
+            else {
+                const char *reason = NULL;
+                switch (gNetworkStartup) {
+                    case ERROR_ETH_LINK_FAIL:     reason = pt ? "Sem cabo de rede" : "No Ethernet link"; break;
+                    case ERROR_ETH_DHCP_FAIL:     reason = pt ? "Falha DHCP" : "DHCP failed"; break;
+                    case ERROR_ETH_SMB_CONN:      reason = pt ? "Servidor inacessível" : "Server unreachable"; break;
+                    case ERROR_ETH_SMB_LOGON:     reason = pt ? "Login/senha inválidos" : "Invalid login"; break;
+                    case ERROR_ETH_SMB_OPENSHARE: reason = pt ? "Pasta não encontrada" : "Share not found"; break;
+                    case ERROR_ETH_SMB_LISTGAMES: reason = pt ? "Erro ao listar jogos" : "List games failed"; break;
+                    case ERROR_ETH_NOT_STARTED:   reason = pt ? "Não iniciado" : "Not started"; break;
+                    default: break;
+                }
+                if (reason)
+                    snprintf(stTxt, sizeof(stTxt), "%s (%d)", reason, gNetworkStartup);
+                else
+                    snprintf(stTxt, sizeof(stTxt), "%s (%d)", pt ? "Desconectado" : "Disconnected", gNetworkStartup);
+            }
+
+            int sw = barWidth(stTxt) + 18;
+            panel(600 - sw, cardY + 8, sw, 22, 6, smbOk ? rgba(16, 42, 28, 128) : rgba(48, 18, 22, 128));
+            fntRenderString(barFont, 600 - sw / 2, cardY + 11, ALIGN_HCENTER, 0, 0, stTxt,
+                            textTint(smbOk ? rgba(196, 246, 214, 128) : rgba(248, 196, 198, 128)));
+
+            /* Step-by-step SMB pipeline: 0=pending, 1=ok, -1=failed */
+            int stStep[5] = {0, 0, 0, 0, 0}; /* Link, IP/DHCP, SMB, Login, Share */
+            if (smbOk) {
+                stStep[0] = stStep[1] = stStep[2] = stStep[3] = stStep[4] = 1;
+            } else if (!smbDisabled && gNetworkStartup != ERROR_ETH_NOT_STARTED) {
+                switch (gNetworkStartup) {
+                    case ERROR_ETH_LINK_FAIL:
+                        stStep[0] = -1; break;
+                    case ERROR_ETH_DHCP_FAIL:
+                        stStep[0] = 1; stStep[1] = -1; break;
+                    case ERROR_ETH_SMB_CONN:
+                        stStep[0] = 1; stStep[1] = 1; stStep[2] = -1; break;
+                    case ERROR_ETH_SMB_LOGON:
+                    case ERROR_ETH_SMB_ECHO:
+                        stStep[0] = 1; stStep[1] = 1; stStep[2] = 1; stStep[3] = -1; break;
+                    case ERROR_ETH_SMB_OPENSHARE:
+                    case ERROR_ETH_SMB_LISTSHARES:
+                    case ERROR_ETH_SMB_LISTGAMES:
+                        stStep[0] = 1; stStep[1] = 1; stStep[2] = 1; stStep[3] = 1; stStep[4] = -1; break;
+                    default:
+                        stStep[0] = -1; break;
+                }
+            }
+
+            const char *stepNamesPt[5] = {"Cabo", "IP/DHCP", "SMB", "Login", "Pasta"};
+            const char *stepNamesEn[5] = {"Link", "IP/DHCP", "SMB", "Login", "Share"};
+            int sx = 40;
+            for (int s = 0; s < 5; s++) {
+                char pillTxt[28];
+                const char *mark = (stStep[s] > 0) ? " OK" : ((stStep[s] < 0) ? " X" : " -");
+                snprintf(pillTxt, sizeof(pillTxt), "%s%s", pt ? stepNamesPt[s] : stepNamesEn[s], mark);
+                int pw = barWidth(pillTxt) + 14;
+                u64 pBg  = (stStep[s] > 0) ? rgba(16, 42, 28, 128) : ((stStep[s] < 0) ? rgba(52, 18, 22, 128) : rowSurfaceColor());
+                u64 pInk = (stStep[s] > 0) ? rgba(178, 244, 202, 128) : ((stStep[s] < 0) ? rgba(250, 186, 190, 128) : mutedInkColor());
+                panel(sx, cardY + 36, pw, 22, 5, pBg);
+                fntRenderString(barFont, sx + pw / 2, cardY + 39, ALIGN_HCENTER, 0, 0, pillTxt, textTint(pInk));
+                sx += pw + 4;
+                if (s < 4) {
+                    fntRenderString(barFont, sx + 2, cardY + 39, ALIGN_NONE, 0, 0, ">", textTint(mutedInkColor()));
+                    sx += 14;
+                }
+            }
+
+            char line1[96], line2[96];
+            if (ps2_ip_use_dhcp) {
+                u8 liveIp[4] = {0, 0, 0, 0};
+                ethGetCachedIP(liveIp);
+                if (liveIp[0] || liveIp[1] || liveIp[2] || liveIp[3])
+                    snprintf(line1, sizeof(line1), "PS2: DHCP (%u.%u.%u.%u)", liveIp[0], liveIp[1], liveIp[2], liveIp[3]);
+                else
+                    snprintf(line1, sizeof(line1), "PS2: DHCP (%s)", pt ? "aguardando IP" : "waiting IP");
+            } else
+                snprintf(line1, sizeof(line1), "PS2: %u.%u.%u.%u", ps2_ip[0], ps2_ip[1], ps2_ip[2], ps2_ip[3]);
+
+            if (gPCShareAddressIsNetBIOS && gPCShareNBAddress[0])
+                snprintf(line2, sizeof(line2), "SMB: \\\\%s\\%s", gPCShareNBAddress, gPCShareName[0] ? gPCShareName : "PS2SMB");
+            else
+                snprintf(line2, sizeof(line2), "SMB: \\\\%u.%u.%u.%u:%d\\%s", pc_ip[0], pc_ip[1], pc_ip[2], pc_ip[3], gPCPort, gPCShareName[0] ? gPCShareName : "PS2SMB");
+
+            modernUILabel(barFont, 40, cardY + 66, 552, line1, textTint(inkColor()));
+            modernUILabel(barFont, 40, cardY + 86, 552, line2, textTint(mutedInkColor()));
+        }
+    }
 }
 
 void modernUICategoryHints(void)

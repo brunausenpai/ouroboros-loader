@@ -16,6 +16,7 @@
 #include "include/guigame.h"
 #include "include/ds34common.h"
 #include "include/vmc_groups.h"
+#include "include/modern_ui.h"
 
 #ifdef PADEMU
 #include <libds34bt.h>
@@ -37,12 +38,15 @@ static int GSMFIELDFix;
 
 static int EnableCheat;
 static int CheatMode;
+static char gCheatStatusLine[96];
+static char gCheatStatusLabel[32];
 
 static int forceGlobalOSDLanguage;
 
 #ifdef PADEMU
-static int EnablePadEmu;
-static int PadEmuSettings;
+static int EnablePadEmu = 1;
+static int PadEmuSettings = 0x00030300;
+static int PadEmuGlobalEdited = 0;
 static union
 {
     struct
@@ -286,11 +290,14 @@ static int guiGameShowVMCConfig(int id, item_list_t *support, char *VMCName, int
 void guiGameShowVMCMenu(int id, item_list_t *support)
 {
     int result = -1;
+    const char *l = lngGetValue();
+    int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
 
     // show dialog
     do {
         diaSetLabel(diaVMCConfig, COMPAT_VMC1_DEFINE, vmc1);
         diaSetLabel(diaVMCConfig, COMPAT_VMC2_DEFINE, vmc2);
+        diaSetLabel(diaVMCConfig, COMPAT_VMC_AUTO8, pt ? "Criar VMC automático (8 MB)" : "Auto-Create VMC (8 MB)");
 
         if (strlen(vmc1))
             diaSetLabel(diaVMCConfig, COMPAT_VMC1_ACTION, _l(_STR_RESET));
@@ -325,6 +332,16 @@ void guiGameShowVMCMenu(int id, item_list_t *support)
                     vmc2[0] = '\0';
                 else
                     snprintf(vmc2, sizeof(vmc2), "generic_%d", 1);
+            }
+        } else if (result == COMPAT_VMC_AUTO8) {
+            if (menuCheckParentalLock() == 0 && support && support->itemGetStartup) {
+                char *startup = support->itemGetStartup(support, id);
+                if (startup && *startup) {
+                    const char *vmcTitle = getGroupIdForTitleId(startup);
+                    snprintf(vmc1, sizeof(vmc1), "%s_0", vmcTitle);
+                    guiGameShowVMCConfig(id, support, vmc1, 0, 1);
+                    modernUISetToastMsg(pt ? "VMC 8 MB pronto no Slot 1" : "8 MB VMC ready on Slot 1", 1);
+                }
             }
         }
     } while (result >= COMPAT_NOEXIT);
@@ -457,6 +474,8 @@ void guiGameShowCheatConfig(void)
     diaSetEnum(diaCheatConfig, CHTCFG_CHEATSOURCE, settingsSource);
     diaSetEnum(diaCheatConfig, CHTCFG_CHEATMODE, cheatmodeNames);
     diaSetEnabled(diaCheatConfig, CHTCFG_CHEATMODE, EnableCheat);
+    diaSetLabel(diaCheatConfig, CHTCFG_STATUS_LBL, gCheatStatusLabel[0] ? gCheatStatusLabel : "CHT");
+    diaSetLabel(diaCheatConfig, CHTCFG_STATUS, gCheatStatusLine);
 
     diaExecuteDialog(diaCheatConfig, -1, 1, &guiGameCheatUpdater);
 }
@@ -814,8 +833,11 @@ void guiGameShowPadEmuConfig(int forceGlobal)
             diaExecuteDialog(diaPadEmuInfo, -1, 1, &guiGamePadEmuInfoUpdater);
         }
 
-        if (result == UIID_BTN_OK)
+        if (result == UIID_BTN_OK) {
+            if (forceGlobalPadEmu || gPadEmuSource == SETTINGS_GLOBAL)
+                PadEmuGlobalEdited = 1;
             break;
+        }
     }
 }
 
@@ -888,8 +910,11 @@ void guiGameShowPadMacroConfig(int forceGlobal)
     while (result != 0) {
         result = diaExecuteDialog(diaPadMacroConfig, result, 1, &guiGamePadMacroUpdater);
 
-        if (result == UIID_BTN_OK)
+        if (result == UIID_BTN_OK) {
+            if (forceGlobalPadEmu || gPadEmuSource == SETTINGS_GLOBAL)
+                PadEmuGlobalEdited = 1;
             break;
+        }
     }
 }
 
@@ -928,7 +953,8 @@ static int guiGameSavePadMacroGameConfig(config_set_t *configSet, int result)
 
 void guiGameSavePadEmuGlobalConfig(config_set_t *configGame)
 {
-    if (gPadEmuSource == SETTINGS_GLOBAL) {
+    if (gPadEmuSource == SETTINGS_GLOBAL && PadEmuGlobalEdited) {
+        configSetInt(configGame, "$PadEmuManual", 1);
         configSetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, EnablePadEmu);
         configSetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, PadEmuSettings);
     }
@@ -1117,9 +1143,11 @@ void guiGameRemoveGlobalSettings(config_set_t *configGame)
 
 #ifdef PADEMU
         // PADEMU
+        configRemoveKey(configGame, "$PadEmuManual");
         configRemoveKey(configGame, CONFIG_ITEM_ENABLEPADEMU);
         configRemoveKey(configGame, CONFIG_ITEM_PADEMUSETTINGS);
         configRemoveKey(configGame, CONFIG_ITEM_PADMACROSETTINGS);
+        PadEmuGlobalEdited = 0;
 #endif
         saveConfig(CONFIG_GAME, 0);
     }
@@ -1244,16 +1272,20 @@ static void guiGameLoadCheatsConfig(config_set_t *configSet, config_set_t *confi
 #ifdef PADEMU
 static void guiGameLoadPadEmuConfig(config_set_t *configSet, config_set_t *configGame)
 {
-    EnablePadEmu = 0;
-    PadEmuSettings = 0;
+    int manualGlobal = 0;
+    EnablePadEmu = 1;
+    PadEmuSettings = 0x00030300;
 
-    // set global settings.
+    // set global settings (keep Plug & Play default unless user explicitly configured global PADEMU).
     gPadEmuSource = 0;
-    configGetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, &EnablePadEmu);
-    configGetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, &PadEmuSettings);
+    if (configGame && configGetInt(configGame, "$PadEmuManual", &manualGlobal) && manualGlobal) {
+        PadEmuGlobalEdited = 1;
+        configGetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, &EnablePadEmu);
+        configGetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, &PadEmuSettings);
+    }
 
     // override global with per-game settings if available and selected.
-    if (!forceGlobalPadEmu) {
+    if (!forceGlobalPadEmu && configSet) {
         configGetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, &gPadEmuSource);
         if (gPadEmuSource == SETTINGS_PERGAME) {
             if (!configGetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, &EnablePadEmu))
@@ -1367,8 +1399,11 @@ void guiGameShowOSDLanguageConfig(int forceGlobal)
     while (result != 0) {
         result = diaExecuteDialog(diaOSDConfig, result, 1, &guiGameOSDLanguageUpdater);
 
-        if (result == UIID_BTN_OK)
+        if (result == UIID_BTN_OK) {
+            if (forceGlobalPadEmu || gPadEmuSource == SETTINGS_GLOBAL)
+                PadEmuGlobalEdited = 1;
             break;
+        }
     }
 }
 static int guiGameSaveOSDLanguageGameConfig(config_set_t *configSet, int result)
@@ -1462,6 +1497,64 @@ void guiGameLoadConfig(item_list_t *support, config_set_t *configSet)
         diaSetInt(diaCompatConfig, COMPAT_MODE_BASE + i, (compatMode & (1 << i)) > 0 ? 1 : 0);
 
     guiGameLoadGSMConfig(configSet, configGame);
+
+    /* Probe real .cht file presence on the active device so Cheat Settings shows live status */
+    {
+        const char *l = lngGetValue();
+        int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
+        snprintf(gCheatStatusLabel, sizeof(gCheatStatusLabel), "%s", pt ? "Arquivo .cht" : "Cheat File");
+        const char *sid = NULL;
+        configGetStr(configSet, CONFIG_ITEM_STARTUP, &sid);
+        char *pfx = (support && support->itemGetPrefix) ? support->itemGetPrefix(support) : NULL;
+        if (sid && *sid && pfx && *pfx) {
+            char chtPath[256];
+            const char *sep = (support->mode == ETH_MODE) ? "\\" : "/";
+            snprintf(chtPath, sizeof(chtPath), "%sCHT%s%s.cht", pfx, sep, sid);
+            FILE *cf = fopen(chtPath, "rb");
+            if (cf) {
+                int codeLines = 0, cheatGroups = 0, inActive = 1;
+                char line[160];
+                while (fgets(line, sizeof(line), cf)) {
+                    char *s = line;
+                    while (*s == ' ' || *s == '\t') s++;
+                    if (*s == '\0' || *s == '\r' || *s == '\n') continue;
+                    if (s[0] == '/' && s[1] == '/') { inActive = 0; continue; }
+                    if (s[0] == '\"') continue;
+                    /* Check 8-hex-digit PS2RD code line: XXXXXXXX YYYYYYYY */
+                    int hexOk = 1;
+                    for (int h = 0; h < 8; h++) {
+                        char ch = s[h];
+                        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
+                            hexOk = 0;
+                            break;
+                        }
+                    }
+                    if (hexOk && (s[8] == ' ' || s[8] == '\t')) {
+                        if (inActive) codeLines++;
+                    } else {
+                        inActive = 1;
+                        cheatGroups++;
+                    }
+                }
+                fclose(cf);
+                if (cheatGroups > 0 || codeLines > 0) {
+                    int shown = cheatGroups > 0 ? cheatGroups : codeLines;
+                    snprintf(gCheatStatusLine, sizeof(gCheatStatusLine),
+                             pt ? "%d cheat(s) ativo(s) · %d linha(s) (%s.cht)"
+                                : "%d active cheat(s) · %d line(s) (%s.cht)",
+                             shown, codeLines, sid);
+                } else {
+                    snprintf(gCheatStatusLine, sizeof(gCheatStatusLine),
+                             pt ? "Encontrado sem códigos ativos (%s.cht)" : "Found with 0 active codes (%s.cht)", sid);
+                }
+            } else {
+                snprintf(gCheatStatusLine, sizeof(gCheatStatusLine), "%s",
+                         pt ? "Não encontrado na pasta CHT/" : "Not found in CHT/ folder");
+            }
+        } else {
+            snprintf(gCheatStatusLine, sizeof(gCheatStatusLine), "—");
+        }
+    }
 
     guiGameLoadCheatsConfig(configSet, configGame);
 #ifdef PADEMU

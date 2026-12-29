@@ -8,6 +8,8 @@
 #include "include/usb_players.h"
 #include "modules/pademu/usb_player_order.h"
 #include "include/modern_ui.h"
+#include "include/keepcase_box3d.h"
+#include "include/popssupport.h"
 #include "include/ioman.h"
 #include "include/gui.h"
 #include "include/guigame.h"
@@ -73,8 +75,9 @@ int configGetStat(config_set_t *configSet, iox_stat_t *stat);
 #endif
 #endif
 
-// App support stuff.
+// App & POPS support stuff.
 static unsigned char shouldAppsUpdate;
+static unsigned char shouldPopsUpdate;
 
 // Network support stuff.
 #define HTTP_IOBUF_SIZE 512
@@ -136,6 +139,7 @@ int gBDMStartMode;
 int gHDDStartMode;
 int gETHStartMode;
 int gAPPStartMode;
+int gPOPSStartMode;
 int bdmCacheSize;
 int hddCacheSize;
 int smbCacheSize;
@@ -269,8 +273,10 @@ static void itemExecSelect(struct menu_item *curMenu)
     if (support) {
         if (support->enabled) {
             if (curMenu->current) {
+                keepcaseBox3DBeginDirectLaunchItem(curMenu);
                 config_set_t *configSet = menuLoadConfig();
                 support->itemLaunch(support, curMenu->current->item.id, configSet);
+                keepcaseBox3DEndDirectLaunch();
             }
         } else {
             // If we're trying to enable BDM support we need to enable it for all BDM menu slots.
@@ -294,6 +300,8 @@ static void itemExecRefresh(struct menu_item *curMenu)
     item_list_t *support = curMenu->userdata;
 
     if (support && support->enabled) {
+        if (support->mode == ETH_MODE)
+            ethRequestRefresh();
         ioPutRequest(IO_MENU_UPDATE_DEFFERED, &support->mode);
         sfxPlay(SFX_CONFIRM);
     }
@@ -332,7 +340,7 @@ static void itemExecTriangle(struct menu_item *curMenu)
                 guiGameLoadConfig(support, gameMenuLoadConfig(NULL));
             }
         } else {
-            if (menuCheckParentalLock() == 0 && gEnableWrite) {
+            if (menuCheckParentalLock() == 0) {
                 menuInitAppMenu();
                 guiSwitchScreen(GUI_SCREEN_APP_MENU);
             }
@@ -344,8 +352,8 @@ static void itemExecTriangle(struct menu_item *curMenu)
 static void initMenuForListSupport(opl_io_module_t *mod)
 {
     mod->menuItem.icon_id = mod->support->itemIconId(mod->support);
-    mod->menuItem.text = NULL;
     mod->menuItem.text_id = mod->support->itemTextId(mod->support);
+    mod->menuItem.text = (mod->menuItem.text_id < 0 && mod->support->mode == POPS_MODE) ? "PS1" : NULL;
     mod->menuItem.visible = 1;
 
     mod->menuItem.userdata = mod->support;
@@ -404,15 +412,19 @@ void initSupport(item_list_t *itemList, int mode, int force_reinit)
         startMode = gHDDStartMode;
     else if (mode == APP_MODE)
         startMode = gAPPStartMode;
+    else if (mode == POPS_MODE)
+        startMode = gPOPSStartMode;
 
     if (startMode) {
         if (!mod->support) {
             mod->support = itemList;
             mod->support->owner = mod;
             initMenuForListSupport(mod);
+        } else {
+            mod->menuItem.visible = 1;
         }
 
-        if (((force_reinit) && (mod->support->enabled)) || (startMode == START_MODE_AUTO && !mod->support->enabled)) {
+        if ((force_reinit) || (startMode == START_MODE_AUTO && !mod->support->enabled)) {
             mod->support->itemInit(mod->support);
             moduleUpdateMenuInternal(mod, 0, 0);
 
@@ -427,9 +439,10 @@ void initSupport(item_list_t *itemList, int mode, int force_reinit)
 static void initAllSupport(int force_reinit)
 {
     bdmEnumerateDevices();
-    initSupport(ethGetObject(0), ETH_MODE, force_reinit || (gNetworkStartup >= ERROR_ETH_SMB_CONN));
+    initSupport(ethGetObject(0), ETH_MODE, force_reinit || ethHasPendingReconnect() || (gNetworkStartup >= ERROR_ETH_SMB_CONN));
     initSupport(hddGetObject(0), HDD_MODE, force_reinit);
     initSupport(appGetObject(0), APP_MODE, force_reinit);
+    initSupport(popsGetObject(0), POPS_MODE, force_reinit);
 }
 
 static void deinitAllSupport(int exception, int modeSelected)
@@ -584,6 +597,33 @@ int oplShouldAppsUpdate(void)
     return result;
 }
 
+int oplShouldPopsUpdate(void)
+{
+    int result = (int)shouldPopsUpdate;
+    shouldPopsUpdate = 0;
+    return result;
+}
+
+int oplScanPopsDevices(void (*callback)(const char *prefix, const char *sep, int ioMode, void *arg), void *arg)
+{
+    int count = 0;
+    for (int i = 0; i < MODE_COUNT; i++) {
+        if (i == APP_MODE || i == POPS_MODE)
+            continue;
+        item_list_t *sup = list_support[i].support;
+        if (sup && sup->enabled && sup->itemGetPrefix) {
+            if (i == ETH_MODE && gNetworkStartup != 0)
+                continue;
+            char *pfx = sup->itemGetPrefix(sup);
+            if (pfx && *pfx) {
+                callback(pfx, i == ETH_MODE ? "\\" : "/", i, arg);
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
 config_set_t *oplGetLegacyAppsConfig(void)
 {
     int i, fd;
@@ -665,6 +705,8 @@ static void updateMenuFromGameList(opl_io_module_t *mdl)
     // refresh device icon and text (for bdm)
     mdl->menuItem.icon_id = mdl->support->itemIconId(mdl->support);
     mdl->menuItem.text_id = mdl->support->itemTextId(mdl->support);
+    if (mdl->menuItem.text_id < 0 && mdl->support->mode == POPS_MODE)
+        mdl->menuItem.text = "PS1";
 
     // read the new game list
     struct gui_update_t *gup = NULL;
@@ -713,9 +755,11 @@ void menuDeferredUpdate(void *data)
     if (mod->support->itemNeedsUpdate(mod->support)) {
         updateMenuFromGameList(mod);
 
-        // If other modes have been updated, then the apps list should be updated too.
-        if (mod->support->mode != APP_MODE)
+        // If other modes have been updated, then the apps & PS1 POPS lists should be updated too.
+        if (mod->support->mode != APP_MODE && mod->support->mode != POPS_MODE) {
             shouldAppsUpdate = 1;
+            shouldPopsUpdate = 1;
+        }
     }
 }
 
@@ -959,6 +1003,7 @@ static void _loadConfig()
             configGetInt(configOPL, CONFIG_OPL_HDD_MODE, &gHDDStartMode);
             configGetInt(configOPL, CONFIG_OPL_ETH_MODE, &gETHStartMode);
             configGetInt(configOPL, CONFIG_OPL_APP_MODE, &gAPPStartMode);
+            configGetInt(configOPL, CONFIG_OPL_POPS_MODE, &gPOPSStartMode);
             configGetInt(configOPL, CONFIG_OPL_ENABLE_ILINK, &gEnableILK);
             configGetInt(configOPL, CONFIG_OPL_ENABLE_MX4SIO, &gEnableMX4SIO);
             configGetInt(configOPL, CONFIG_OPL_ENABLE_BDMHDD, &gEnableBdmHDD);
@@ -1008,6 +1053,7 @@ static void _loadConfig()
         }
     }
 
+    modernUILoadFavorites();
     applyConfig(themeID, langID, 0);
 
     lscret = result;
@@ -1130,6 +1176,7 @@ static void _saveConfig()
         configSetInt(configOPL, CONFIG_OPL_HDD_MODE, gHDDStartMode);
         configSetInt(configOPL, CONFIG_OPL_ETH_MODE, gETHStartMode);
         configSetInt(configOPL, CONFIG_OPL_APP_MODE, gAPPStartMode);
+        configSetInt(configOPL, CONFIG_OPL_POPS_MODE, gPOPSStartMode);
         configSetInt(configOPL, CONFIG_OPL_BDM_CACHE, bdmCacheSize);
         configSetInt(configOPL, CONFIG_OPL_HDD_CACHE, hddCacheSize);
         configSetInt(configOPL, CONFIG_OPL_SMB_CACHE, smbCacheSize);
@@ -1190,8 +1237,8 @@ static void _saveConfig()
 
 void applyConfig(int themeID, int langID, int skipDeviceRefresh)
 {
-    if (gDefaultDevice < 0 || gDefaultDevice > APP_MODE)
-        gDefaultDevice = APP_MODE;
+    if (gDefaultDevice < 0 || gDefaultDevice >= MODE_COUNT)
+        gDefaultDevice = BDM_MODE;
 
     guiUpdateScrollSpeed();
 
@@ -1753,7 +1800,7 @@ static void setDefaults(void)
     gHDDSpindown = 20;
     gScrollSpeed = 1;
     gExitPath[0] = '\0';
-    gDefaultDevice = APP_MODE;
+    gDefaultDevice = BDM_MODE;
     gAutosort = 1;
     gAutoRefresh = 0;
     gEnableDebug = 0;
@@ -1782,6 +1829,7 @@ static void setDefaults(void)
     gHDDStartMode = START_MODE_DISABLED;
     gETHStartMode = START_MODE_DISABLED;
     gAPPStartMode = START_MODE_DISABLED;
+    gPOPSStartMode = START_MODE_AUTO;
 
     gEnableILK = 0;
     gEnableMX4SIO = 0;

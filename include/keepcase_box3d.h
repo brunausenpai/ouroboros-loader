@@ -9,5 +9,7 @@ void keepcaseBox3DHandleInput(void);
 void keepcaseBox3DRender(void);
 int  keepcaseBox3DIsLaunching(void);
 void keepcaseBox3DRenderLoading(void);
+void keepcaseBox3DBeginDirectLaunchItem(struct menu_item *curMenu);
+void keepcaseBox3DEndDirectLaunch(void);
 
 #endif

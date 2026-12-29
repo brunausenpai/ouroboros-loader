@@ -1,4 +1,5 @@
 #include "include/opl.h"
+#include "include/lang.h"
 #include "include/renderman.h"
 #include "include/keepcase_pdf.h"
 #include <stdio.h>
@@ -6,15 +7,31 @@
 #include <string.h>
 #include <malloc.h>
 #include <setjmp.h>
+#include <errno.h>
 #include <jpeglib.h>
 #include <zlib.h>
 
 #define KC_PDF_TEX_W 512
 #define KC_PDF_TEX_H 512
 
-static inline u16 kcRgbToCt16(u8 r, u8 g, u8 b)
+static int pdfIsPt(void)
 {
-    return (u16)(((r >> 3) & 0x1F) | (((g >> 3) & 0x1F) << 5) | (((b >> 3) & 0x1F) << 10) | 0x8000);
+    const char *l = lngGetValue();
+    return (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
+}
+
+/* Ordered Bayer 2x2 dithering eliminates 16-bit CT16 color banding at zero extra VRAM cost */
+static inline u16 kcRgbToCt16Dither(u8 r, u8 g, u8 b, int x, int y)
+{
+    static const u8 bayer2x2[2][2] = {{0, 4}, {6, 2}};
+    int d = bayer2x2[y & 1][x & 1];
+    int dr = (int)r + d;
+    int dg = (int)g + d;
+    int db = (int)b + d;
+    if (dr > 255) dr = 255;
+    if (dg > 255) dg = 255;
+    if (db > 255) db = 255;
+    return (u16)(((dr >> 3) & 0x1F) | (((dg >> 3) & 0x1F) << 5) | (((db >> 3) & 0x1F) << 10) | 0x8000);
 }
 
 static int parseIntAfterKey(const char *buf, int len, const char *key)
@@ -49,18 +66,19 @@ static int hasSubstr(const char *buf, int len, const char *needle)
     return 0;
 }
 
-static long findEndstream(FILE *f, long startOffset, long maxScan)
+static long findEndstreamFd(int fd, long startOffset, long maxScan)
 {
-    if (fseek(f, startOffset, SEEK_SET) != 0)
+    if (lseek(fd, startOffset, SEEK_SET) < 0)
         return -1;
-    unsigned char buf[4096];
+    unsigned char buf[8192];
     long scanned = 0;
     const char *tag = "endstream";
     int match = 0;
     while (scanned < maxScan) {
-        size_t n = fread(buf, 1, sizeof(buf), f);
-        if (n == 0) break;
-        for (size_t i = 0; i < n; i++) {
+        int n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) {
             if (buf[i] == (unsigned char)tag[match]) {
                 match++;
                 if (match == 9)
@@ -76,42 +94,53 @@ static long findEndstream(FILE *f, long startOffset, long maxScan)
 
 int kcPdfOpen(KcPdfManual *pdf, const char *path)
 {
+    int pt = pdfIsPt();
     memset(pdf, 0, sizeof(*pdf));
     pdf->zoom = 1.0f;
     pdf->targetZoom = 1.0f;
 
     if (!path || !path[0]) {
-        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "Manual PDF nao encontrado em ART/");
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "Manual PDF não encontrado em ART/" : "PDF manual not found in ART/");
         return 0;
     }
 
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "Falha ao abrir _MANUAL.pdf");
+    int fd = open(path, O_RDONLY, 0);
+    if (fd < 0) {
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "Falha ao abrir _MANUAL.pdf" : "Failed to open _MANUAL.pdf");
         return 0;
     }
 
     strncpy(pdf->path, path, sizeof(pdf->path) - 1);
 
-    const int CHUNK = 16384;
+    const int CHUNK = 65536;
     const int OVERLAP = 640;
     unsigned char *buf = (unsigned char *)malloc(CHUNK + OVERLAP + 1);
     if (!buf) {
-        fclose(f);
-        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "Memoria insuficiente para PDF");
+        close(fd);
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "Memória insuficiente para abrir o PDF" : "Insufficient memory for PDF");
         return 0;
     }
 
     long filePos = 0;
     int carry = 0;
     while (pdf->pageCount < KC_PDF_MAX_PAGES) {
-        size_t nread = fread(buf + carry, 1, CHUNK, f);
-        int total = carry + (int)nread;
+        int nread = 0;
+        while (nread < CHUNK) {
+            int r = read(fd, buf + carry + nread, CHUNK - nread);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            nread += r;
+        }
+        int total = carry + nread;
         if (total <= 16)
             break;
 
-        int searchEnd = (nread == (size_t)CHUNK) ? (total - 16) : total;
-        for (int i = 0; i < searchEnd - 6; i++) {
+        int startScan = (carry > 16) ? (carry - 16) : 0;
+        int searchEnd = (nread == CHUNK) ? (total - 16) : total;
+        for (int i = startScan; i < searchEnd - 6; i++) {
             if (buf[i] == 's' && memcmp(buf + i, "stream", 6) == 0) {
                 if (i >= 3 && memcmp(buf + i - 3, "end", 3) == 0)
                     continue;
@@ -157,9 +186,9 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
                 if (declaredLen > 32 && declaredLen < 4 * 1024 * 1024) {
                     sLen = (unsigned int)declaredLen;
                 } else {
-                    long curPos = ftell(f);
-                    long endPos = findEndstream(f, streamAbs, 2 * 1024 * 1024);
-                    fseek(f, curPos, SEEK_SET);
+                    long curPos = lseek(fd, 0, SEEK_CUR);
+                    long endPos = findEndstreamFd(fd, streamAbs, 2 * 1024 * 1024);
+                    lseek(fd, curPos, SEEK_SET);
                     if (endPos > streamAbs)
                         sLen = (unsigned int)(endPos - streamAbs);
                 }
@@ -178,7 +207,7 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
             }
         }
 
-        if (nread < (size_t)CHUNK)
+        if (nread < CHUNK)
             break;
         filePos += (long)nread;
         carry = OVERLAP;
@@ -186,13 +215,14 @@ int kcPdfOpen(KcPdfManual *pdf, const char *path)
     }
 
     free(buf);
-    fclose(f);
+    close(fd);
 
     if (pdf->pageCount == 0) {
-        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "PDF sem paginas JPEG/Flate suportadas");
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "PDF sem páginas compatíveis (use o Ouroboros Manager)" : "Unsupported PDF format (convert with Ouroboros Manager)");
         return 0;
     }
-    snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%d paginas", pdf->pageCount);
+    snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), pt ? "%d páginas" : "%d pages", pdf->pageCount);
     return 1;
 }
 
@@ -237,6 +267,9 @@ static int decodeJpegToCt16(const unsigned char *data, unsigned int len,
 
     if (cinfo.jpeg_color_space != JCS_CMYK && cinfo.jpeg_color_space != JCS_YCCK)
         cinfo.out_color_space = JCS_RGB;
+    cinfo.dct_method = JDCT_IFAST;
+    cinfo.do_fancy_upsampling = FALSE;
+    cinfo.do_block_smoothing = FALSE;
 
     jpeg_start_decompress(&cinfo);
     int decW = (int)cinfo.output_width;
@@ -275,7 +308,7 @@ static int decodeJpegToCt16(const unsigned char *data, unsigned int len,
                 } else {
                     r = p[0]; g = p[1]; b = p[2];
                 }
-                outRow[x] = kcRgbToCt16(r, g, b);
+                outRow[x] = kcRgbToCt16Dither(r, g, b, x, nextDstY);
             }
             nextDstY++;
         }
@@ -315,7 +348,7 @@ static int decodeFlateToCt16(const unsigned char *data, unsigned int len,
             u8 r = p[0];
             u8 g = (comps >= 3) ? p[1] : p[0];
             u8 b = (comps >= 3) ? p[2] : p[0];
-            outRow[x] = kcRgbToCt16(r, g, b);
+            outRow[x] = kcRgbToCt16Dither(r, g, b, x, y);
         }
     }
     free(raw);
@@ -328,61 +361,85 @@ int kcPdfLoadPage(KcPdfManual *pdf, int pageIdx)
         return 0;
     if (pageIdx < 0) pageIdx = 0;
     if (pageIdx >= pdf->pageCount) pageIdx = pdf->pageCount - 1;
-    pdf->currentPage = pageIdx;
 
+    int pt = pdfIsPt();
     const KcPdfPageInfo *pg = &pdf->pages[pageIdx];
+
     FILE *f = fopen(pdf->path, "rb");
-    if (!f) return 0;
+    if (!f) {
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "Falha ao ler página do PDF" : "Failed to read PDF page");
+        return 0;
+    }
 
     unsigned char *streamBuf = (unsigned char *)malloc(pg->streamLen);
-    if (!streamBuf) { fclose(f); return 0; }
+    if (!streamBuf) {
+        fclose(f);
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "Memória insuficiente para página" : "Insufficient memory for page");
+        return 0;
+    }
+
     if (fseek(f, pg->streamOffset, SEEK_SET) != 0 ||
         fread(streamBuf, 1, pg->streamLen, f) != pg->streamLen) {
         free(streamBuf);
         fclose(f);
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                 pt ? "Erro de leitura na página" : "Page read error");
         return 0;
     }
     fclose(f);
 
-    u16 *dst16 = (u16 *)pdf->pageTex.Mem;
-    if (!dst16) {
-        dst16 = (u16 *)memalign(128, (size_t)KC_PDF_TEX_W * (size_t)KC_PDF_TEX_H * sizeof(u16));
-        if (!dst16) { free(streamBuf); return 0; }
+    /* Single clean reusable 512x512 CT16 buffer (512 KB total) — avoids 1.5 MB RAM pressure & pointer swaps */
+    u16 *pixels = (u16 *)pdf->pageTex.Mem;
+    if (!pixels) {
+        pixels = (u16 *)memalign(128, (size_t)KC_PDF_TEX_W * (size_t)KC_PDF_TEX_H * sizeof(u16));
+        if (!pixels) {
+            free(streamBuf);
+            snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "%s",
+                     pt ? "Sem memória de textura" : "Out of texture memory");
+            return 0;
+        }
+        memset(&pdf->pageTex, 0, sizeof(pdf->pageTex));
+        pdf->pageTex.Width = KC_PDF_TEX_W;
+        pdf->pageTex.Height = KC_PDF_TEX_H;
+        pdf->pageTex.PSM = GS_PSM_CT16;
+        pdf->pageTex.Filter = GS_FILTER_LINEAR;
+        pdf->pageTex.Delayed = 1;
+        pdf->pageTex.Mem = (u32 *)pixels;
     }
 
     int origW = pg->width, origH = pg->height;
     int ok = 0;
     if (pg->filter == KC_PDF_FILTER_DCT)
-        ok = decodeJpegToCt16(streamBuf, pg->streamLen, dst16, &origW, &origH);
+        ok = decodeJpegToCt16(streamBuf, pg->streamLen, pixels, &origW, &origH);
     else if (pg->filter == KC_PDF_FILTER_FLATE)
-        ok = decodeFlateToCt16(streamBuf, pg->streamLen, pg, dst16);
+        ok = decodeFlateToCt16(streamBuf, pg->streamLen, pg, pixels);
     free(streamBuf);
 
     if (!ok) {
-        if (!pdf->pageTex.Mem) free(dst16);
-        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "Erro ao decodificar pagina %d", pageIdx + 1);
+        snprintf(pdf->statusMsg, sizeof(pdf->statusMsg),
+                 pt ? "Erro ao decodificar página %d" : "Failed to decode page %d", pageIdx + 1);
         return 0;
     }
 
-    pdf->pageTex.Width = KC_PDF_TEX_W;
-    pdf->pageTex.Height = KC_PDF_TEX_H;
-    pdf->pageTex.PSM = GS_PSM_CT16;
-    pdf->pageTex.Filter = GS_FILTER_LINEAR;
-    pdf->pageTex.Delayed = 1;
-    pdf->pageTex.Mem = (u32 *)dst16;
+    pdf->currentPage = pageIdx;
     rmInvalidateTexture(&pdf->pageTex);
     pdf->origW = origW;
     pdf->origH = origH;
     pdf->pageLoaded = 1;
-    snprintf(pdf->statusMsg, sizeof(pdf->statusMsg), "Pag %d / %d", pageIdx + 1, pdf->pageCount);
+    snprintf(pdf->statusMsg, sizeof(pdf->statusMsg),
+             pt ? "Pág %d / %d" : "Page %d / %d", pageIdx + 1, pdf->pageCount);
     return 1;
 }
 
 void kcPdfClose(KcPdfManual *pdf)
 {
     if (!pdf) return;
-    if (pdf->pageTex.Mem) {
+    if (pdf->pageTex.Vram || pdf->pageTex.Mem) {
         rmUnloadTexture(&pdf->pageTex);
+    }
+    if (pdf->pageTex.Mem) {
         free(pdf->pageTex.Mem);
         pdf->pageTex.Mem = NULL;
     }

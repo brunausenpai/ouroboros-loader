@@ -117,7 +117,11 @@ static void cacheLoadImage(void *data)
     trace->loadMs = (unsigned)((double)(finishedAt-startedAt)*1000/CLOCKS_PER_SEC);
     texGetReadDiagnostics(&trace->stage, &trace->expected, &trace->received);
     trace->width = texture->Width;trace->height = texture->Height;trace->psm = texture->PSM;trace->uid = req->cacheUID;
-    if (result < 0 || !texture->Mem)
+    if (result == ERR_NO_MEM) {
+        /* Transient RAM shortage must NEVER permanently blacklist valid art (-2)! */
+        req->entry->UID = 0;
+        req->entry->lastUsed = -1;
+    } else if (result < 0 || !texture->Mem)
         req->entry->lastUsed = 0;
     else
         /* Zero means failed, including when fast USB completes on frame zero. */

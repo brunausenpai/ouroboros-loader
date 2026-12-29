@@ -11,6 +11,7 @@
 #include "include/cheatman.h"
 #include "include/ps2cnf.h"
 #include "include/gui.h"
+#include "include/guigame.h"
 #include "include/usb_players.h"
 
 #define NEWLIB_PORT_AWARE
@@ -141,7 +142,8 @@ static int loadISOGameListCache(const char *path, struct game_cache_list *cache)
 
     freeISOGameListCache(cache);
 
-    sprintf(filename, "%s/games.bin", path);
+    char sep = (strncmp(path, "smb", 3) == 0) ? '\\' : '/';
+    sprintf(filename, "%s%cgames.bin", path, sep);
     file = fopen(filename, "rb");
     if (file != NULL) {
         fseek(file, 0, SEEK_END);
@@ -233,7 +235,8 @@ static int updateISOGameList(const char *path, const struct game_cache_list *cac
     LOG("updateISOGameList: caching new game list.\n");
 
     result = 0;
-    sprintf(filename, "%s/games.bin", path);
+    char sep = (strncmp(path, "smb", 3) == 0) ? '\\' : '/';
+    sprintf(filename, "%s%cgames.bin", path, sep);
     if ((head != NULL) && (count > 0)) {
         list = (base_game_info_t *)memalign(64, sizeof(base_game_info_t) * count);
 
@@ -306,87 +309,192 @@ static int queryISOGameListCache(const struct game_cache_list *cache, base_game_
     return ENOENT;
 }
 
+struct iso_fname_node
+{
+    char name[256];
+    int format;
+    int nameLen;
+    struct iso_fname_node *next;
+};
+
 static int scanForISO(char *path, char type, struct game_list_t **glist)
 {
     int count = 0;
     struct game_cache_list cache = {0, NULL};
     base_game_info_t cachedGInfo;
     char fullpath[256];
-    struct dirent *dirent;
-    DIR *dir;
+    char activePath[256];
+    int isSmb = (strncmp(path, "smb", 3) == 0);
+    char sep = isSmb ? '\\' : '/';
 
-    int cacheLoaded = loadISOGameListCache(path, &cache) == 0;
+    snprintf(activePath, sizeof(activePath), "%s", path);
+    struct iso_fname_node *fhead = NULL, *ftail = NULL;
 
-    if ((dir = opendir(path)) != NULL) {
-        size_t base_path_len = strlen(path);
-        strcpy(fullpath, path);
-        fullpath[base_path_len] = '/';
-
-        while ((dirent = readdir(dir)) != NULL) {
-            int NameLen;
-            int format = isValidIsoName(dirent->d_name, &NameLen);
-
-            if (format <= 0 || NameLen > ISO_GAME_NAME_MAX)
-                continue; // Skip files that cannot be supported properly.
-
-            strcpy(fullpath + base_path_len + 1, dirent->d_name);
-
-            struct game_list_t *next = malloc(sizeof(struct game_list_t));
-            if (!next)
-                break; // Out of memory
-
-            next->next = *glist;
-            *glist = next;
-            base_game_info_t *game = &next->gameinfo;
-            memset(game, 0, sizeof(base_game_info_t));
-
-            if (format == GAME_FORMAT_OLD_ISO) {
-                // old iso format can't be cached
-                strncpy(game->name, &dirent->d_name[GAME_STARTUP_MAX], NameLen);
-                game->name[NameLen] = '\0';
-                strncpy(game->startup, dirent->d_name, GAME_STARTUP_MAX - 1);
-                game->startup[GAME_STARTUP_MAX - 1] = '\0';
-                strncpy(game->extension, &dirent->d_name[GAME_STARTUP_MAX + NameLen], sizeof(game->extension) - 1);
-                game->extension[sizeof(game->extension) - 1] = '\0';
-            } else if (cacheLoaded && queryISOGameListCache(&cache, &cachedGInfo, dirent->d_name) == 0) {
-                // use cached entry
-                memcpy(game, &cachedGInfo, sizeof(base_game_info_t));
-            } else {
-                // need to mount and read SYSTEM.CNF
-                char startup[GAME_STARTUP_MAX];
-                int MountFD = fileXioMount("iso:", fullpath, FIO_MT_RDONLY);
-
-                if (MountFD < 0 || GetStartupExecName("iso:/SYSTEM.CNF;1", startup, GAME_STARTUP_MAX - 1) != 0) {
-                    fileXioUmount("iso:");
-                    *glist = next->next;
-                    free(next);
-                    continue;
+    if (isSmb) {
+        /* Use fileXioDopen/Dread directly for smb0: so PS2SDK libcglue __path_absolute
+         * never mangles "smb0:DVD", and close the SMB directory handle BEFORE mounting
+         * ISOs via fileXioMount("iso:", ...) so strict SMB servers never drop the scan! */
+        int dfd = fileXioDopen(activePath);
+        if (dfd < 0) {
+            /* Try with leading backslash after smb0: (e.g. smb0:\DVD) */
+            const char *colon = strchr(path, ':');
+            if (colon && colon[1] != '\\' && colon[1] != '/') {
+                snprintf(activePath, sizeof(activePath), "%.*s\\%s", (int)(colon - path + 1), path, colon + 1);
+                dfd = fileXioDopen(activePath);
+            }
+        }
+        if (dfd < 0) {
+            /* Fallback for case-sensitive Linux/router SMB shares ("cd" / "dvd") */
+            snprintf(activePath, sizeof(activePath), "%s", path);
+            size_t len = strlen(activePath);
+            if (len >= 3 && strcmp(activePath + len - 3, "DVD") == 0)
+                strcpy(activePath + len - 3, "dvd");
+            else if (len >= 2 && strcmp(activePath + len - 2, "CD") == 0)
+                strcpy(activePath + len - 2, "cd");
+            dfd = fileXioDopen(activePath);
+            if (dfd < 0) {
+                const char *colon = strchr(activePath, ':');
+                if (colon && colon[1] != '\\' && colon[1] != '/') {
+                    char altPath[256];
+                    snprintf(altPath, sizeof(altPath), "%.*s\\%s", (int)(colon - activePath + 1), activePath, colon + 1);
+                    dfd = fileXioDopen(altPath);
+                    if (dfd >= 0)
+                        snprintf(activePath, sizeof(activePath), "%s", altPath);
                 }
+            }
+        }
 
-                strcpy(game->startup, startup);
-                strncpy(game->name, dirent->d_name, NameLen);
-                game->name[NameLen] = '\0';
-                strncpy(game->extension, &dirent->d_name[NameLen], sizeof(game->extension) - 1);
-                game->extension[sizeof(game->extension) - 1] = '\0';
+        if (dfd >= 0) {
+            iox_dirent_t xdirent;
+            while (fileXioDread(dfd, &xdirent) > 0) {
+                int NameLen;
+                int format = isValidIsoName(xdirent.name, &NameLen);
+                if (format <= 0 || NameLen > ISO_GAME_NAME_MAX)
+                    continue;
+                struct iso_fname_node *fn = (struct iso_fname_node *)malloc(sizeof(struct iso_fname_node));
+                if (!fn)
+                    break;
+                snprintf(fn->name, sizeof(fn->name), "%s", xdirent.name);
+                fn->format = format;
+                fn->nameLen = NameLen;
+                fn->next = NULL;
+                if (!fhead) fhead = ftail = fn;
+                else { ftail->next = fn; ftail = fn; }
+            }
+            fileXioDclose(dfd);
+        }
+    } else {
+        DIR *dir;
+        struct dirent *dirent;
+        if ((dir = opendir(activePath)) != NULL) {
+            while ((dirent = readdir(dir)) != NULL) {
+                int NameLen;
+                int format = isValidIsoName(dirent->d_name, &NameLen);
+                if (format <= 0 || NameLen > ISO_GAME_NAME_MAX)
+                    continue;
+                struct iso_fname_node *fn = (struct iso_fname_node *)malloc(sizeof(struct iso_fname_node));
+                if (!fn)
+                    break;
+                snprintf(fn->name, sizeof(fn->name), "%s", dirent->d_name);
+                fn->format = format;
+                fn->nameLen = NameLen;
+                fn->next = NULL;
+                if (!fhead) fhead = ftail = fn;
+                else { ftail->next = fn; ftail = fn; }
+            }
+            closedir(dir);
+        }
+    }
 
-                fileXioUmount("iso:");
+    int cacheLoaded = loadISOGameListCache(activePath, &cache) == 0;
+    size_t base_path_len = strlen(activePath);
+    strcpy(fullpath, activePath);
+    fullpath[base_path_len] = sep;
+
+    while (fhead != NULL) {
+        struct iso_fname_node *fn = fhead;
+        fhead = fhead->next;
+
+        int NameLen = fn->nameLen;
+        int format = fn->format;
+        snprintf(fullpath + base_path_len + 1, sizeof(fullpath) - base_path_len - 1, "%s", fn->name);
+
+        struct game_list_t *next = malloc(sizeof(struct game_list_t));
+        if (!next) {
+            free(fn);
+            break; // Out of memory
+        }
+
+        next->next = *glist;
+        *glist = next;
+        base_game_info_t *game = &next->gameinfo;
+        memset(game, 0, sizeof(base_game_info_t));
+
+        if (format == GAME_FORMAT_OLD_ISO) {
+            // old iso format can't be cached
+            strncpy(game->name, &fn->name[GAME_STARTUP_MAX], NameLen);
+            game->name[NameLen] = '\0';
+            strncpy(game->startup, fn->name, GAME_STARTUP_MAX - 1);
+            game->startup[GAME_STARTUP_MAX - 1] = '\0';
+            strncpy(game->extension, &fn->name[GAME_STARTUP_MAX + NameLen], sizeof(game->extension) - 1);
+            game->extension[sizeof(game->extension) - 1] = '\0';
+        } else if (cacheLoaded && queryISOGameListCache(&cache, &cachedGInfo, fn->name) == 0) {
+            // use cached entry
+            memcpy(game, &cachedGInfo, sizeof(base_game_info_t));
+        } else {
+            // need to mount and read SYSTEM.CNF
+            char startup[GAME_STARTUP_MAX];
+            int MountFD = fileXioMount("iso:", fullpath, FIO_MT_RDONLY);
+            if (MountFD < 0 && isSmb) {
+                /* Retry with alternate smb0:\ vs smb0: prefix in case server/smbman expects it */
+                char altFull[256];
+                const char *colon = strchr(fullpath, ':');
+                if (colon) {
+                    if (colon[1] == '\\')
+                        snprintf(altFull, sizeof(altFull), "%.*s%s", (int)(colon - fullpath + 1), fullpath, colon + 2);
+                    else
+                        snprintf(altFull, sizeof(altFull), "%.*s\\%s", (int)(colon - fullpath + 1), fullpath, colon + 1);
+                    MountFD = fileXioMount("iso:", altFull, FIO_MT_RDONLY);
+                }
             }
 
-            game->parts = 1;
-            game->media = type;
-            game->format = format;
-            game->sizeMB = 0;
+            if (MountFD < 0 || GetStartupExecName("iso:/SYSTEM.CNF;1", startup, GAME_STARTUP_MAX - 1) != 0) {
+                fileXioUmount("iso:");
+                *glist = next->next;
+                free(next);
+                free(fn);
+                continue;
+            }
 
-            count++;
+            strcpy(game->startup, startup);
+            strncpy(game->name, fn->name, NameLen);
+            game->name[NameLen] = '\0';
+            strncpy(game->extension, &fn->name[NameLen], sizeof(game->extension) - 1);
+            game->extension[sizeof(game->extension) - 1] = '\0';
+
+            fileXioUmount("iso:");
         }
-        closedir(dir);
+
+        game->parts = 1;
+        game->media = type;
+        game->format = format;
+        game->sizeMB = 0;
+
+        count++;
+        free(fn);
+    }
+
+    while (fhead != NULL) {
+        struct iso_fname_node *fn = fhead;
+        fhead = fhead->next;
+        free(fn);
     }
 
     if (cacheLoaded) {
-        updateISOGameList(path, &cache, *glist, count);
+        updateISOGameList(activePath, &cache, *glist, count);
         freeISOGameListCache(&cache);
     } else {
-        updateISOGameList(path, NULL, *glist, count);
+        updateISOGameList(activePath, NULL, *glist, count);
     }
 
     return count;
@@ -632,31 +740,37 @@ int sbPrepare(base_game_info_t *game, config_set_t *configSet, int size_cdvdman,
     config_set_t *configGame = configGetByType(CONFIG_GAME);
 
 #ifdef PADEMU
+    int padEmuManualGlobal = 0;
     gPadEmuSource = 0;
-    gEnablePadEmu = 0;
-    gPadEmuSettings = 0;
+    gEnablePadEmu = 1;
+    gPadEmuSettings = 0x00030300; /* Default Plug & Play: USB, both players, vibration enabled */
     gPadMacroSource = 0;
     gPadMacroSettings = 0;
 
-    if (configGetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, &gPadEmuSource)) {
+    if (configGetInt(configSet, CONFIG_ITEM_PADEMUSOURCE, &gPadEmuSource) && gPadEmuSource == SETTINGS_PERGAME) {
+        gEnablePadEmu = 0;
+        gPadEmuSettings = 0;
         configGetInt(configSet, CONFIG_ITEM_ENABLEPADEMU, &gEnablePadEmu);
         configGetInt(configSet, CONFIG_ITEM_PADEMUSETTINGS, &gPadEmuSettings);
-    } else {
+        gUsbPlayerLaunchPreference = (gEnablePadEmu && !(gPadEmuSettings & 0xFF)) ? usbPlayersResolveForLaunch() : 0;
+    } else if (configGetInt(configGame, "$PadEmuManual", &padEmuManualGlobal) && padEmuManualGlobal) {
+        gEnablePadEmu = 0;
+        gPadEmuSettings = 0;
         configGetInt(configGame, CONFIG_ITEM_ENABLEPADEMU, &gEnablePadEmu);
         configGetInt(configGame, CONFIG_ITEM_PADEMUSETTINGS, &gPadEmuSettings);
+        gUsbPlayerLaunchPreference = (gEnablePadEmu && !(gPadEmuSettings & 0xFF)) ? usbPlayersResolveForLaunch() : 0;
+    } else {
+        gUsbPlayerLaunchPreference = usbPlayersResolveForLaunch();
+        if (!gUsbPlayerLaunchPreference)
+            gPadEmuSettings = 0x00030000 | (usbPlayersAutoMask() << 8);
     }
 
-    if (configGetInt(configSet, CONFIG_ITEM_PADMACROSOURCE, &gPadMacroSource)) {
+    if (configGetInt(configSet, CONFIG_ITEM_PADMACROSOURCE, &gPadMacroSource) && gPadMacroSource == SETTINGS_PERGAME) {
         configGetInt(configSet, CONFIG_ITEM_PADMACROSETTINGS, &gPadMacroSettings);
     } else {
         configGetInt(configGame, CONFIG_ITEM_PADMACROSETTINGS, &gPadMacroSettings);
     }
 
-    gEnablePadEmu=1;
-    gPadEmuSettings=0x00030300; /* USB, both players, vibration enabled. */
-    gUsbPlayerLaunchPreference=usbPlayersResolveForLaunch();
-    if(!gUsbPlayerLaunchPreference)
-        gPadEmuSettings=0x00030000|(usbPlayersAutoMask()<<8);
     if (gEnablePadEmu) {
         settings->fakemodule_flags |= FAKE_MODULE_FLAG_USBD;
     }
@@ -848,7 +962,7 @@ static void sbCreateFoldersFromList(const char *path, const char **folders)
 
 void sbCreateFolders(const char *path, int createDiscImgFolders)
 {
-    const char *basicFolders[] = {"CFG", "THM", "LNG", "ART", "VMC", "CHT", "APPS", NULL};
+    const char *basicFolders[] = {"CFG", "THM", "LNG", "ART", "VMC", "CHT", "APPS", "POPS", NULL};
     const char *discImgFolders[] = {"CD", "DVD", NULL};
 
     sbCreateFoldersFromList(path, basicFolders);

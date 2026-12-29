@@ -50,7 +50,12 @@ static int gameCategory(int id)
         case GAME_COMPAT_SETTINGS:return 0;
         case GAME_GSM_SETTINGS:return 1;
         case GAME_VMC_SETTINGS:return 2;
-        case GAME_USB_PLAYERS_SETTINGS:return 3;
+        case GAME_USB_PLAYERS_SETTINGS:
+#ifdef PADEMU
+        case GAME_PADEMU_SETTINGS:
+        case GAME_PADMACRO_SETTINGS:
+#endif
+            return 3;
         default:return 4;
     }
 }

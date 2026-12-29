@@ -52,8 +52,6 @@ static int showPartPopup = 0;
 static int showThmPopup;
 static int showLngPopup;
 
-static clock_t popupTimer;
-
 // forward decl.
 static void guiShow();
 
@@ -101,17 +99,8 @@ static gui_screen_handler_t *screenHandler = &screenHandlers[GUI_SCREEN_MAIN];
 static gui_screen_handler_t *screenHandlerTarget = NULL;
 static int transIndex;
 
-// Helper perlin noise data
-#define PLASMA_H              32
-#define PLASMA_W              32
-#define PLASMA_ROWS_PER_FRAME 6
-#define FADE_SIZE             256
-
-static GSTEXTURE gBackgroundTex;
-static int pperm[512];
+#define FADE_SIZE 256
 static float fadetbl[FADE_SIZE + 1];
-
-static VU_VECTOR pgrad3[12] = {{1, 1, 0, 1}, {-1, 1, 0, 1}, {1, -1, 0, 1}, {-1, -1, 0, 1}, {1, 0, 1, 1}, {-1, 0, 1, 1}, {1, 0, -1, 1}, {-1, 0, -1, 1}, {0, 1, 1, 1}, {0, -1, 1, 1}, {0, 1, -1, 1}, {0, -1, -1, 1}};
 
 void guiReloadScreenExtents()
 {
@@ -141,27 +130,8 @@ void guiInit(void)
 
     guiReloadScreenExtents();
 
-    // background texture - for perlin
-    gBackgroundTex.Width = PLASMA_W;
-    gBackgroundTex.Height = PLASMA_H;
-    gBackgroundTex.Mem = memalign(128, PLASMA_W * PLASMA_H * 4);
-    gBackgroundTex.PSM = GS_PSM_CT32;
-    gBackgroundTex.Filter = GS_FILTER_LINEAR;
-    gBackgroundTex.Vram = 0;
-    gBackgroundTex.VramClut = 0;
-    gBackgroundTex.Clut = NULL;
-    gBackgroundTex.ClutStorageMode = GS_CLUT_STORAGE_CSM1;
-
-    // Precalculate the values for the perlin noise plasma
-    int i;
-    for (i = 0; i < 256; ++i) {
-        pperm[i] = rand() % 256;
-        pperm[i + 256] = pperm[i];
-    }
-
-    for (i = 0; i <= FADE_SIZE; ++i) {
+    for (int i = 0; i <= FADE_SIZE; ++i) {
         float t = (float)(i) / FADE_SIZE;
-
         fadetbl[i] = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
     }
 }
@@ -169,8 +139,6 @@ void guiInit(void)
 void guiEnd()
 {
     ouroborosAnimationEnd();
-    if (gBackgroundTex.Mem)
-        free(gBackgroundTex.Mem);
 
     DeleteSema(gSemaId);
     DeleteSema(gGUILockSemaId);
@@ -206,32 +174,43 @@ void guiEndFrame(void)
 
 void guiShowAbout()
 {
-    char OPLVersion[40];
-    char OPLBuildDetails[40];
+    static char titleStr[64];
+    static char subtitleStr[96];
+    static char buildDetails[96];
+    static char cfgDirLabel[32];
+    static char cfgDirInfo[96];
+    static char companionInfo[96];
 
-    snprintf(OPLVersion, sizeof(OPLVersion), "Open PS2 Loader %s", OPL_VERSION);
-    diaSetLabel(diaAbout, ABOUT_TITLE, OPLVersion);
+    const char *l = lngGetValue();
+    int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
 
-    snprintf(OPLBuildDetails, sizeof(OPLBuildDetails), "GSM %s"
-                                                       " - UDMA+"
-#ifdef __RTL
-                                                       " - RTL"
-#endif
-#ifdef IGS
-                                                       " - IGS %s"
-#endif
+    snprintf(titleStr, sizeof(titleStr), "Ouroboros Loader v1.0.3");
+    snprintf(subtitleStr, sizeof(subtitleStr), "%s",
+             pt ? "Launcher OLED 60 FPS para PlayStation 2 — Caixas 3D, Manuais PDF e PS1 POPS"
+                : "60 FPS OLED Launcher for PlayStation 2 — 3D Keep-Cases, PDF Manuals & PS1 POPS");
+    snprintf(buildDetails, sizeof(buildDetails), "BDM/exFAT · SMB · HDD · PS1 POPS · 3D · PDF · GSM %s%s",
+             GSM_VERSION,
 #ifdef PADEMU
-                                                       " - PADEMU"
-#endif
-             // Version numbers
-             ,
-             GSM_VERSION
-#ifdef IGS
-             ,
-             IGS_VERSION
+             " · PADEMU/XInput"
+#else
+             ""
 #endif
     );
-    diaSetLabel(diaAbout, ABOUT_BUILD_DETAILS, OPLBuildDetails);
+    snprintf(cfgDirLabel, sizeof(cfgDirLabel), "%s", pt ? "Config / Tela" : "Config / Screen");
+    const char *cdir = configGetDir();
+    snprintf(cfgDirInfo, sizeof(cfgDirInfo), "%s  ·  %s",
+             (cdir && *cdir) ? cdir : "mc?:OPL",
+             gWideScreen ? "16:9 Widescreen" : (pt ? "4:3 Padrão" : "4:3 Standard"));
+    snprintf(companionInfo, sizeof(companionInfo), "%s",
+             pt ? "Use o Ouroboros Manager para capas, mídias e manuais PDF"
+                : "Use Ouroboros Manager for full media, covers & PDF manuals");
+
+    diaSetLabel(diaAbout, ABOUT_TITLE, titleStr);
+    diaSetLabel(diaAbout, ABOUT_SUBTITLE, subtitleStr);
+    diaSetLabel(diaAbout, ABOUT_BUILD_DETAILS, buildDetails);
+    diaSetLabel(diaAbout, ABOUT_CONFIG_DIR_LBL, cfgDirLabel);
+    diaSetLabel(diaAbout, ABOUT_CONFIG_DIR, cfgDirInfo);
+    diaSetLabel(diaAbout, ABOUT_COMPANION, companionInfo);
 
     diaExecuteDialog(diaAbout, -1, 1, NULL);
 }
@@ -245,7 +224,7 @@ void guiCheckNotifications(int checkTheme, int checkLang)
         }
 
         if (checkLang) {
-            if (lngGetGuiValue() != 0)
+            if (lngGetGuiValue() >= 2)
                 showLngPopup = 1;
         }
     }
@@ -255,72 +234,43 @@ static void guiResetNotifications(void)
 {
     showThmPopup = 0;
     showLngPopup = 0;
-    popupTimer = 0;
-}
-
-static void guiRenderNotifications(char *string, int y)
-{
-    int x;
-
-    x = screenWidth - rmUnScaleX(fntCalcDimensions(gTheme->fonts[0], string)) - 10;
-
-    rmDrawRect(x - 10, y, screenWidth - x, MENU_ITEM_HEIGHT + 10, gColDarker);
-    fntRenderString(gTheme->fonts[0], x - 5, y + 5, ALIGN_NONE, 0, 0, string, gTheme->textColor);
 }
 
 static void guiShowNotifications(void)
 {
     char notification[128];
     char *col_pos;
-    int y = 10;
-    int yadd = 35;
 
     if (showPartPopup || showThmPopup || showLngPopup || showCfgPopup) {
-        if (!popupTimer) {
-            popupTimer = clock() + 5000 * (CLOCKS_PER_SEC / 1000);
-            sfxPlay(SFX_MESSAGE);
-        }
-
-        if (showPartPopup) {
-            col_pos = strchr(gOPLPart, ':');
-            col_pos++;
-
-            snprintf(notification, sizeof(notification), _l(_STR_PARTITION_NOTIFICATION), col_pos);
-            guiRenderNotifications(notification, y);
-            y += yadd;
-        }
-
+        notification[0] = '\0';
         if (showCfgPopup) {
             snprintf(notification, sizeof(notification), _l(_STR_CFG_NOTIFICATION), configGetDir());
             if ((col_pos = strchr(notification, ':')) != NULL)
                 *(col_pos + 1) = '\0';
-
-            guiRenderNotifications(notification, y);
-            y += yadd;
-        }
-
-        if (showThmPopup) {
-            snprintf(notification, sizeof(notification), _l(_STR_THM_NOTIFICATION), thmGetFilePath(thmGetGuiValue()));
-            if ((col_pos = strchr(notification, ':')) != NULL)
-                *(col_pos + 1) = '\0';
-
-            guiRenderNotifications(notification, y);
-            y += yadd;
-        }
-
-        if (showLngPopup) {
+        } else if (showPartPopup) {
+            col_pos = strchr(gOPLPart, ':');
+            if (col_pos) {
+                col_pos++;
+                snprintf(notification, sizeof(notification), _l(_STR_PARTITION_NOTIFICATION), col_pos);
+            }
+        } else if (showLngPopup) {
             snprintf(notification, sizeof(notification), _l(_STR_LNG_NOTIFICATION), lngGetFilePath(lngGetGuiValue()));
             if ((col_pos = strchr(notification, ':')) != NULL)
                 *(col_pos + 1) = '\0';
-
-            guiRenderNotifications(notification, y);
+        } else if (showThmPopup) {
+            snprintf(notification, sizeof(notification), _l(_STR_THM_NOTIFICATION), thmGetFilePath(thmGetGuiValue()));
+            if ((col_pos = strchr(notification, ':')) != NULL)
+                *(col_pos + 1) = '\0';
         }
 
-        if (clock() >= popupTimer) {
-            guiResetNotifications();
-            showPartPopup = 0;
-            showCfgPopup = 0;
+        if (notification[0]) {
+            sfxPlay(SFX_MESSAGE);
+            modernUISetToastMsg(notification, 1);
         }
+
+        guiResetNotifications();
+        showPartPopup = 0;
+        showCfgPopup = 0;
     }
 }
 
@@ -484,8 +434,10 @@ int guiDeviceTypeToIoMode(int deviceType)
         return ETH_MODE;
     else if (deviceType == 2)
         return HDD_MODE;
-    else
+    else if (deviceType == 3)
         return APP_MODE;
+    else
+        return POPS_MODE;
 }
 
 int guiIoModeToDeviceType(int ioMode)
@@ -503,6 +455,8 @@ int guiIoModeToDeviceType(int ioMode)
             return 2;
         case APP_MODE:
             return 3;
+        case POPS_MODE:
+            return 4;
         default:
             return 0;
     }
@@ -511,14 +465,19 @@ int guiIoModeToDeviceType(int ioMode)
 void guiShowConfig()
 {
     // configure the enumerations
-    const char *deviceNames[] = {_l(_STR_BDM_GAMES), _l(_STR_NET_GAMES), _l(_STR_HDD_GAMES), _l(_STR_APPS), NULL};
+    const char *l = lngGetValue();
+    int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
+    const char *popsModeLbl = pt ? "Modo de início PS1 (POPS)" : "PS1 Games (POPS) start mode";
+    const char *deviceNames[] = {_l(_STR_BDM_GAMES), _l(_STR_NET_GAMES), _l(_STR_HDD_GAMES), _l(_STR_APPS), "PS1 (POPS)", NULL};
     const char *deviceModes[] = {_l(_STR_OFF), _l(_STR_MANUAL), _l(_STR_AUTO), NULL};
 
+    diaSetLabel(diaConfig, CFG_POPSMODE_LBL, popsModeLbl);
     diaSetEnum(diaConfig, CFG_DEFDEVICE, deviceNames);
     diaSetEnum(diaConfig, CFG_BDMMODE, deviceModes);
     diaSetEnum(diaConfig, CFG_HDDMODE, deviceModes);
     diaSetEnum(diaConfig, CFG_ETHMODE, deviceModes);
     diaSetEnum(diaConfig, CFG_APPMODE, deviceModes);
+    diaSetEnum(diaConfig, CFG_POPSMODE, deviceModes);
 
     diaSetInt(diaConfig, CFG_BDMCACHE, bdmCacheSize);
     diaSetInt(diaConfig, CFG_HDDCACHE, hddCacheSize);
@@ -545,6 +504,7 @@ void guiShowConfig()
     diaSetInt(diaConfig, CFG_HDDMODE, gHDDStartMode);
     diaSetInt(diaConfig, CFG_ETHMODE, gETHStartMode);
     diaSetInt(diaConfig, CFG_APPMODE, gAPPStartMode);
+    diaSetInt(diaConfig, CFG_POPSMODE, gPOPSStartMode);
 
     int ret = diaExecuteDialog(diaConfig, -1, 1, &guiUpdater);
     if (ret) {
@@ -564,6 +524,7 @@ void guiShowConfig()
         diaGetInt(diaConfig, CFG_HDDMODE, &gHDDStartMode);
         diaGetInt(diaConfig, CFG_ETHMODE, &gETHStartMode);
         diaGetInt(diaConfig, CFG_APPMODE, &gAPPStartMode);
+        diaGetInt(diaConfig, CFG_POPSMODE, &gPOPSStartMode);
         diaGetInt(diaConfig, CFG_BDMCACHE, &bdmCacheSize);
         diaGetInt(diaConfig, CFG_HDDCACHE, &hddCacheSize);
         diaGetInt(diaConfig, CFG_SMBCACHE, &smbCacheSize);
@@ -679,9 +640,13 @@ reselect_video_mode:
     diaSetEnum(diaUIConfig, UICFG_THEME, (const char **)thmGetGuiList());
     diaSetEnum(diaUIConfig, UICFG_LANG, (const char **)lngGetGuiList());
     diaSetEnum(diaUIConfig, UICFG_VMODE, vmodeNames);
-    static const char *modernAccents[]={"Azul","Lilas","Rosa","Menta","Turquesa","Coral","Pessego","Vermelho","Indigo","Grafite","Prata","Dourado",NULL};
-    diaSetEnum(diaUIConfig,UICFG_MODERN_ACCENT,modernAccents);
-    diaSetInt(diaUIConfig,UICFG_MODERN_ACCENT,gModernAccent);
+    static const char *modernAccentsPt[] = {"Azul", "Lilás", "Rosa", "Menta", "Turquesa", "Coral", "Pêssego", "Vermelho", "Índigo", "Grafite", "Prata", "Dourado", NULL};
+    static const char *modernAccentsEn[] = {"Blue", "Lilac", "Rose", "Mint", "Teal", "Coral", "Peach", "Red", "Indigo", "Graphite", "Silver", "Gold", NULL};
+    const char *curLng = lngGetValue();
+    int uiPt = (curLng && (strstr(curLng, "Portug") || strstr(curLng, "portug") || strstr(curLng, "PT")));
+    diaSetLabel(diaUIConfig, UICFG_MODERN_ACCENT_LBL, uiPt ? "Cor da interface" : "Interface Color");
+    diaSetEnum(diaUIConfig, UICFG_MODERN_ACCENT, uiPt ? modernAccentsPt : modernAccentsEn);
+    diaSetInt(diaUIConfig, UICFG_MODERN_ACCENT, gModernAccent);
     diaSetInt(diaUIConfig, UICFG_THEME, thmGetGuiValue());
     diaSetInt(diaUIConfig, UICFG_LANG, lngGetGuiValue());
     diaSetInt(diaUIConfig, UICFG_AUTOSORT, gAutosort);
@@ -844,11 +809,23 @@ void guiShowNetConfig(void)
         if (result == NETCFG_RECONNECT) {
             if (gETHStartMode != START_MODE_AUTO)
                 gETHStartMode = START_MODE_AUTO;
-            if (ethGetObject(1) != NULL && gNetworkStartup < ERROR_ETH_SMB_CONN)
-                gNetworkStartup = ERROR_ETH_SMB_LOGON;
+            diaAutoSavePending = 1;
+            ethForceReconnect();
+        } else {
+            /* User saved changes in Network Config via Back/OK: reconnect SMB automatically if enabled or configured */
+            if (gETHStartMode == START_MODE_DISABLED && (gPCShareName[0] || (!gPCShareAddressIsNetBIOS && pc_ip[0]) || gPCShareNBAddress[0]))
+                gETHStartMode = START_MODE_AUTO;
+            if (gETHStartMode != START_MODE_DISABLED)
+                ethForceReconnect();
+            diaAutoSavePending = 1;
         }
 
         applyConfig(-1, -1, 0);
+        if (gETHStartMode != START_MODE_DISABLED) {
+            const char *l = lngGetValue();
+            int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
+            modernUISetToastMsg(pt ? "Conectando ao SMB..." : "Connecting to SMB...", 1);
+        }
     }
 }
 
@@ -925,11 +902,17 @@ void guiShowAudioConfig(void)
 void guiShowControllerConfig(void)
 {
     int value;
+    const char *l = lngGetValue();
+    int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
 
     // configure the enumerations
     const char *scrollSpeeds[] = {_l(_STR_SLOW), _l(_STR_MEDIUM), _l(_STR_FAST), NULL};
     const char *selectButtons[] = {_l(_STR_CIRCLE), _l(_STR_CROSS), NULL};
     const char *sensitivity[] = {_l(_STR_LOW), _l(_STR_MEDIUM), _l(_STR_HIGH), NULL};
+
+#ifdef PADEMU
+    diaSetLabel(diaControllerConfig, USB_PLAYERS_BUTTON, pt ? "Jogadores (P1 / P2)" : "Players (P1 / P2)");
+#endif
 
     diaSetEnum(diaControllerConfig, UICFG_SCROLL, scrollSpeeds);
     diaSetEnum(diaControllerConfig, CFG_SELECTBUTTON, selectButtons);
@@ -1053,7 +1036,7 @@ static void guiHandleOp(struct gui_update_t *item)
             break;
 
         case GUI_OP_SORT:
-            submenuSort(item->menu.subMenu);
+            submenuSortEx(item->menu.subMenu, item->menu.menu ? (item_list_t *)item->menu.menu->userdata : NULL);
             item->menu.menu->submenu = *item->menu.subMenu;
 
             if (!item->menu.menu->remindLast)
@@ -1110,163 +1093,9 @@ static void guiRenderGreeting(int alpha)
     ouroborosDrawEclipse(alpha);
 }
 
-static float mix(float a, float b, float t)
-{
-    return a + (b - a) * t;
-}
-
 static float fade(float t)
 {
     return fadetbl[(int)(t * FADE_SIZE)];
-}
-
-// The same as mix, but with 8 (2*4) values mixed at once
-static void VU0MixVec(VU_VECTOR *a, VU_VECTOR *b, float mix, VU_VECTOR *res)
-{
-    asm volatile(
-#if __GNUC__ > 3
-        "lqc2           $vf1, (%[a])\n"        // load the first vector
-        "lqc2           $vf2, (%[b])\n"        // load the second vector
-        "qmtc2          %[mix], $vf3\n"        // move the mix value from reg to VU
-        "vaddw.x        $vf5, $vf0, $vf0\n"    // vf5.x = 1
-        "vsub.x         $vf4x, $vf5x, $vf3x\n" // subtract 1 - vf3,x, store the result in vf4.x
-        "vmulax.xyzw    $ACC, $vf1, $vf3x\n"   // multiply vf1 by vf3.x, store the result in ACC
-        "vmaddx.xyzw    $vf1, $vf2, $vf4x\n"   // multiply vf2 by vf4.x add ACC, store the result in vf1
-        "sqc2           $vf1, (%[res])\n"      // transfer the result in acc to the ee
-#else
-        "lqc2           vf1, (%[a])\n"      // load the first vector
-        "lqc2           vf2, (%[b])\n"      // load the second vector
-        "qmtc2          %[mix], vf3\n"      // move the mix value from reg to VU
-        "vaddw.x        vf5, vf00, vf00\n"  // vf5.x = 1
-        "vsub.x         vf4x, vf5x, vf3x\n" // subtract 1 - vf3,x, store the result in vf4.x
-        "vmulax.xyzw    ACC, vf1, vf3x\n"   // multiply vf1 by vf3.x, store the result in ACC
-        "vmaddx.xyzw    vf1, vf2, vf4x\n"   // multiply vf2 by vf4.x add ACC, store the result in vf1
-        "sqc2           vf1, (%[res])\n"    // transfer the result in acc to the ee
-#endif
-        : [res] "+r"(res), "=m"(*res)
-        : [a] "r"(a), [b] "r"(b), [mix] "r"(mix), "m"(*a), "m"(*b));
-}
-
-static float guiCalcPerlin(float x, float y, float z)
-{
-    // Taken from: http://people.opera.com/patrickl/experiments/canvas/plasma/perlin-noise-classical.js
-    // By Sean McCullough
-
-    // Find unit grid cell containing point
-    int X = floorf(x);
-    int Y = floorf(y);
-    int Z = floorf(z);
-
-    // Get relative xyz coordinates of point within that cell
-    x = x - X;
-    y = y - Y;
-    z = z - Z;
-
-    // Wrap the integer cells at 255 (smaller integer period can be introduced here)
-    X = X & 255;
-    Y = Y & 255;
-    Z = Z & 255;
-
-    // Calculate a set of eight hashed gradient indices
-    int gi000 = pperm[X + pperm[Y + pperm[Z]]] % 12;
-    int gi001 = pperm[X + pperm[Y + pperm[Z + 1]]] % 12;
-    int gi010 = pperm[X + pperm[Y + 1 + pperm[Z]]] % 12;
-    int gi011 = pperm[X + pperm[Y + 1 + pperm[Z + 1]]] % 12;
-    int gi100 = pperm[X + 1 + pperm[Y + pperm[Z]]] % 12;
-    int gi101 = pperm[X + 1 + pperm[Y + pperm[Z + 1]]] % 12;
-    int gi110 = pperm[X + 1 + pperm[Y + 1 + pperm[Z]]] % 12;
-    int gi111 = pperm[X + 1 + pperm[Y + 1 + pperm[Z + 1]]] % 12;
-
-    // The gradients of each corner are now:
-    // g000 = grad3[gi000];
-    // g001 = grad3[gi001];
-    // g010 = grad3[gi010];
-    // g011 = grad3[gi011];
-    // g100 = grad3[gi100];
-    // g101 = grad3[gi101];
-    // g110 = grad3[gi110];
-    // g111 = grad3[gi111];
-    // Calculate noise contributions from each of the eight corners
-    VU_VECTOR vec;
-    vec.x = x;
-    vec.y = y;
-    vec.z = z;
-    vec.w = 1;
-
-    VU_VECTOR a, b;
-
-    // float n000
-    a.x = Vu0DotProduct(&pgrad3[gi000], &vec);
-
-    vec.y -= 1;
-
-    // float n010
-    a.z = Vu0DotProduct(&pgrad3[gi010], &vec);
-
-    vec.x -= 1;
-
-    // float n110
-    b.z = Vu0DotProduct(&pgrad3[gi110], &vec);
-
-    vec.y += 1;
-
-    // float n100
-    b.x = Vu0DotProduct(&pgrad3[gi100], &vec);
-
-    vec.z -= 1;
-
-    // float n101
-    b.y = Vu0DotProduct(&pgrad3[gi101], &vec);
-
-    vec.y -= 1;
-
-    // float n111
-    b.w = Vu0DotProduct(&pgrad3[gi111], &vec);
-
-    vec.x += 1;
-
-    // float n011
-    a.w = Vu0DotProduct(&pgrad3[gi011], &vec);
-
-    vec.y += 1;
-
-    // float n001
-    a.y = Vu0DotProduct(&pgrad3[gi001], &vec);
-
-    // Compute the fade curve value for each of x, y, z
-    float u = fade(x);
-    float v = fade(y);
-    float w = fade(z);
-
-    // TODO: Low priority... This could be done on VU0 (xyzw for the first 4 mixes)
-    // The result in sw
-    // Interpolate along x the contributions from each of the corners
-    VU_VECTOR rv;
-    VU0MixVec(&b, &a, u, &rv);
-
-    // TODO: The VU0MixVec could as well mix the results (as follows) - might improve performance...
-    // Interpolate the four results along y
-    float nxy0 = mix(rv.x, rv.z, v);
-    float nxy1 = mix(rv.y, rv.w, v);
-    // Interpolate the two last results along z
-    float nxyz = mix(nxy0, nxy1, w);
-
-    return nxyz;
-}
-
-static float dir = 0.02;
-static float perz = -100;
-static int pery = 0;
-static unsigned char curbgColor[3] = {0, 0, 0};
-
-static int cdirection(unsigned char a, unsigned char b)
-{
-    if (a == b)
-        return 0;
-    else if (a > b)
-        return -1;
-    else
-        return 1;
 }
 
 void guiDrawBGPlasma()
@@ -1417,18 +1246,19 @@ static void guiDrawOverlays()
     }
 #endif
 
-    // Last Played Auto Start
+    // Last Played Auto Start (styled Ouroboros OLED card instead of dark raw text)
     if (!pending && DisableCron == 0 && endIntro) {
         if (CronStart == 0) {
             CronStart = clock() / CLOCKS_PER_SEC;
         } else {
-            char strAutoStartInNSecs[21];
-            clock_t CronCurrent;
-
-            CronCurrent = clock() / CLOCKS_PER_SEC;
+            char strAutoStartInNSecs[48];
+            clock_t CronCurrent = clock() / CLOCKS_PER_SEC;
             RemainSecs = gAutoStartLastPlayed - (CronCurrent - CronStart);
             snprintf(strAutoStartInNSecs, sizeof(strAutoStartInNSecs), _l(_STR_AUTO_START_IN_N_SECS), RemainSecs);
-            fntRenderString(gTheme->fonts[0], screenWidth / 2, screenHeight / 2, ALIGN_CENTER, 0, 0, strAutoStartInNSecs, GS_SETREG_RGBA(0x60, 0x60, 0x60, 0x80));
+            modernUIPanel(152, 368, 336, 54);
+            modernUIRoundedRect(160, 380, 3, 30, 1, modernUIAccentColor(0));
+            fntRenderString(gTheme->fonts[0], 320, 386, ALIGN_HCENTER, 0, 0, strAutoStartInNSecs,
+                            GS_SETREG_RGBA(121, 122, 124, 128));
         }
     }
 
@@ -1797,7 +1627,10 @@ void guiManageCheats(void)
     int terminate = 0;
     int cheatCount = 0;
     int selectedCheat = 0;
-    int visibleCheats = 10; // Maximum number of cheats visible on screen
+    int visibleCheats = 10;
+    int btnBack = (gSelectButton == KEY_CIRCLE) ? KEY_CROSS : KEY_CIRCLE;
+    const char *l = lngGetValue();
+    int pt = (l && (strstr(l, "Portug") || strstr(l, "portug") || strstr(l, "PT")));
 
     while (cheatCount < MAX_CODES && strlen(gCheats[cheatCount].name) > 0)
         cheatCount++;
@@ -1808,29 +1641,75 @@ void guiManageCheats(void)
         guiStartFrame();
         readPads();
 
-        if (getKeyOn(KEY_UP) && selectedCheat > 0) {
-            selectedCheat -= 1;
+        if (cheatCount > 0) {
+            if (getKey(KEY_UP)) {
+                selectedCheat = (selectedCheat > 0) ? (selectedCheat - 1) : (cheatCount - 1);
+                sfxPlay(SFX_CURSOR);
+            } else if (getKey(KEY_DOWN)) {
+                selectedCheat = (selectedCheat + 1) % cheatCount;
+                sfxPlay(SFX_CURSOR);
+            } else if (getKey(KEY_L1)) {
+                selectedCheat = (selectedCheat >= visibleCheats) ? (selectedCheat - visibleCheats) : 0;
+                sfxPlay(SFX_CURSOR);
+            } else if (getKey(KEY_R1)) {
+                selectedCheat = (selectedCheat + visibleCheats < cheatCount) ? (selectedCheat + visibleCheats) : (cheatCount - 1);
+                sfxPlay(SFX_CURSOR);
+            }
+
             if (selectedCheat < offset)
                 offset = selectedCheat;
-        }
-
-        if (getKeyOn(KEY_DOWN) && selectedCheat < cheatCount - 1) {
-            selectedCheat += 1;
-            if (selectedCheat >= offset + visibleCheats)
+            else if (selectedCheat >= offset + visibleCheats)
                 offset = selectedCheat - visibleCheats + 1;
-        }
 
-        if (getKeyOn(gSelectButton)) {
-            if (!(strncasecmp(gCheats[selectedCheat].name, "mastercode", 10) == 0 || strncasecmp(gCheats[selectedCheat].name, "master code", 11) == 0))
-                gCheats[selectedCheat].enabled = !gCheats[selectedCheat].enabled;
+            if (getKeyOn(gSelectButton)) {
+                int isMaster = (strncasecmp(gCheats[selectedCheat].name, "mastercode", 10) == 0 ||
+                                strncasecmp(gCheats[selectedCheat].name, "master code", 11) == 0);
+                if (!isMaster) {
+                    gCheats[selectedCheat].enabled = !gCheats[selectedCheat].enabled;
+                    sfxPlay(SFX_CONFIRM);
+                } else {
+                    sfxPlay(SFX_CANCEL);
+                }
+            }
+
+            /* Square toggles all non-mastercode cheats ON / OFF at once */
+            if (getKeyOn(KEY_SQUARE)) {
+                int anyOff = 0;
+                for (int i = 0; i < cheatCount; i++) {
+                    int isMaster = (strncasecmp(gCheats[i].name, "mastercode", 10) == 0 ||
+                                    strncasecmp(gCheats[i].name, "master code", 11) == 0);
+                    if (!isMaster && !gCheats[i].enabled) { anyOff = 1; break; }
+                }
+                for (int i = 0; i < cheatCount; i++) {
+                    int isMaster = (strncasecmp(gCheats[i].name, "mastercode", 10) == 0 ||
+                                    strncasecmp(gCheats[i].name, "master code", 11) == 0);
+                    if (!isMaster) gCheats[i].enabled = anyOff;
+                }
+                sfxPlay(SFX_CONFIRM);
+            }
         }
 
         if (getKeyOn(KEY_START))
             terminate = 1;
-
-        guiShow();
+        else if (getKeyOn(btnBack)) {
+            /* Disable all optional cheats and proceed without cheats */
+            for (int i = 0; i < cheatCount; i++) {
+                int isMaster = (strncasecmp(gCheats[i].name, "mastercode", 10) == 0 ||
+                                strncasecmp(gCheats[i].name, "master code", 11) == 0);
+                if (!isMaster) gCheats[i].enabled = 0;
+            }
+            terminate = 2;
+        }
 
         modernUIFrame(_l(_STR_CHEAT_SELECTION));
+
+        int activeCount = 0;
+        for (int i = 0; i < cheatCount; i++)
+            if (gCheats[i].enabled) activeCount++;
+
+        char countHdr[48];
+        snprintf(countHdr, sizeof(countHdr), pt ? "%d / %d ativos" : "%d / %d active", activeCount, cheatCount);
+        modernUILabel(gTheme->fonts[0], 484, 18, 132, countHdr, modernUIAccentColor(2));
 
         int renderedCheats = 0;
         for (int i = offset; renderedCheats < visibleCheats && i < cheatCount; i++) {
@@ -1838,27 +1717,32 @@ void guiManageCheats(void)
                 continue;
 
             int enabled = gCheats[i].enabled;
+            int isMaster = (strncasecmp(gCheats[i].name, "mastercode", 10) == 0 ||
+                            strncasecmp(gCheats[i].name, "master code", 11) == 0);
+            int rowY = 74 + (renderedCheats * 35);
 
-            int boxX = 50;
-            int boxY = 100 + (renderedCheats * 30);
-            int boxWidth = rmWideScale(25);
-            int boxHeight = 17;
+            modernUIRow(24, rowY, 592, 31, i == selectedCheat, 0);
+            modernUILabel(gTheme->fonts[0], 42, rowY + 6, 488, gCheats[i].name, gTheme->textColor);
 
-            modernUIRow(30,boxY-3,580,28,i==selectedCheat,0);
-            if (enabled) {
-                rmDrawRect(boxX, boxY + 3, boxWidth, boxHeight, gTheme->textColor);
-                rmDrawRect(boxX + 2, boxY + 5, boxWidth - 4, boxHeight - 4, gTheme->selTextColor);
+            if (isMaster) {
+                modernUILabel(gTheme->fonts[0], 538, rowY + 6, 68, "MASTER", modernUIAccentColor(2));
+            } else {
+                modernUIToggle(558, rowY + 6, enabled);
             }
-
-            modernUILabel(gTheme->fonts[0],boxX+35,boxY+3,440,gCheats[i].name,gTheme->textColor);
-            modernUILabel(gTheme->fonts[0],548,boxY+3,48,_l(enabled?_STR_ON:_STR_OFF),gTheme->textColor);
             renderedCheats++;
         }
 
-        guiDrawIconAndText(gSelectButton == KEY_CIRCLE ? CIRCLE_ICON : CROSS_ICON, _STR_SELECT, gTheme->fonts[0], 70, 448, gTheme->selTextColor);
-        guiDrawIconAndText(START_ICON, _STR_RUN, gTheme->fonts[0], 500, 448, gTheme->selTextColor);
+        if (offset > 0)
+            modernUILabel(gTheme->fonts[0], 622, 74, 12, "^", modernUIAccentColor(2));
+        if (offset + visibleCheats < cheatCount)
+            modernUILabel(gTheme->fonts[0], 622, 404, 12, "v", modernUIAccentColor(2));
+
+        guiDrawIconAndText(gSelectButton == KEY_CIRCLE ? CIRCLE_ICON : CROSS_ICON, _STR_SELECT, gTheme->fonts[0], 32, 448, gTheme->textColor);
+        guiDrawIconAndText(SQUARE_ICON, _STR_ALL_SETTINGS, gTheme->fonts[0], 174, 448, gTheme->textColor);
+        guiDrawIconAndText(START_ICON, _STR_RUN, gTheme->fonts[0], 366, 448, gTheme->textColor);
+        guiDrawIconAndText(btnBack == KEY_CIRCLE ? CIRCLE_ICON : CROSS_ICON, _STR_CANCEL, gTheme->fonts[0], 492, 448, gTheme->textColor);
         guiEndFrame();
     }
 
-    sfxPlay(SFX_CONFIRM);
+    sfxPlay(terminate == 2 ? SFX_CANCEL : SFX_CONFIRM);
 }

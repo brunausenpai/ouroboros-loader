@@ -7,6 +7,7 @@
  */
 #include "include/opl.h"
 #include "include/modern_ui.h"
+#include "include/ethsupport.h"
 #include "include/ouroboros_anim.h"
 #include "include/usb_players.h"
 #include "modules/pademu/usb_player_order.h"
@@ -20,7 +21,7 @@
 #include <malloc.h>
 #include <time.h>
 
-#define UI_RECORDS 20
+#define UI_RECORDS 28
 #define UI_ARTS 6
 
 typedef struct {
@@ -37,6 +38,16 @@ static const char *patterns[UI_ARTS] = {"COV", "BG", "LGO", "ICO", "SCR", "SCR2"
 int gModernAccent = 7;
 static clock_t toastUntil;
 static int toastSaved;
+static char toastCustom[128];
+static char letterBadgeChar;
+static clock_t letterBadgeUntil;
+static char gSearchQueryBadge[32];
+static int gSearchMatchIdx = 0, gSearchMatchTotal = 0;
+
+#define MAX_UI_FAVORITES 256
+static char gFavoriteIds[MAX_UI_FAVORITES][32];
+static int gFavoriteCount = 0;
+static int gInfoFullscreenShot = 0;
 
 /* 12 WCAG-calibrated accent colors (compatible with saved user configs). */
 static const unsigned char accents[12][3] = {
@@ -46,6 +57,11 @@ static const unsigned char accents[12][3] = {
 };
 
 static u64 rgba(int r, int g, int b, int a) { return GS_SETREG_RGBA(r, g, b, a); }
+static int gFavOnlyFilter = 0;
+
+int modernUIGetFavFilter(void) { return gFavOnlyFilter; }
+void modernUISetFavFilter(int on) { gFavOnlyFilter = on ? 1 : 0; }
+
 static int uiIsPt(void)
 {
     const char *l = lngGetValue();
@@ -108,29 +124,62 @@ void modernUIBackground(void)
 
 static void solid(int x, int y, int w, int h, u64 color)
 {
-    static u32 pixels[64] __attribute__((aligned(128)));
-    static GSTEXTURE fill;
-    rm_quad_t q;
-    if (!fill.Mem) {
-        memset(&fill, 0, sizeof(fill));
-        for (int i = 0; i < 64; i++) pixels[i] = 0x80808080;
-        fill.Width = 8; fill.Height = 8; fill.PSM = GS_PSM_CT32;
-        fill.Mem = pixels; fill.Filter = GS_FILTER_NEAREST; fill.Delayed = 1;
-    }
-    q.ul.x = rmScaleX(x); q.ul.y = rmScaleY(y);
-    q.br.x = rmScaleX(x + w); q.br.y = rmScaleY(y + h);
-    if (q.br.x <= q.ul.x || q.br.y <= q.ul.y) return;
-    q.ul.u = q.br.u = 4; q.ul.v = q.br.v = 4;
-    q.color = color; q.txt = &fill; rmDrawQuad(&q);
+    if (w <= 0 || h <= 0) return;
+    rmDrawRect(x, y, w, h, color);
 }
 
 typedef struct { GSTEXTURE texture; u64 a, b; int used; } ui_panel;
-static ui_panel panels[24];
+static ui_panel panels[12];
+static u8 gPanelAlphaMask[64 * 64];
+static GSTEXTURE gWhitePanelTex;
+static int gPanelMaskReady = 0;
+
+static void initPanelMask(void)
+{
+    if (gPanelMaskReady) return;
+    gPanelMaskReady = 1;
+    for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+            int coverage = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                float fy = y + (sy + 0.5f) * 0.25f;
+                float dy = fy < 16.0f ? 16.0f - fy : (fy > 48.0f ? fy - 48.0f : 0.0f);
+                float dy2 = dy * dy;
+                for (int sx = 0; sx < 4; sx++) {
+                    float fx = x + (sx + 0.5f) * 0.25f;
+                    float dx = fx < 16.0f ? 16.0f - fx : (fx > 48.0f ? fx - 48.0f : 0.0f);
+                    if (dx * dx + dy2 <= 256.0f) coverage++;
+                }
+            }
+            gPanelAlphaMask[y * 64 + x] = (u8)coverage;
+        }
+    }
+    memset(&gWhitePanelTex, 0, sizeof(gWhitePanelTex));
+    gWhitePanelTex.Mem = memalign(128, 64 * 64 * 4);
+    if (gWhitePanelTex.Mem) {
+        gWhitePanelTex.Width = gWhitePanelTex.Height = 64;
+        gWhitePanelTex.PSM = GS_PSM_CT32;
+        gWhitePanelTex.Filter = GS_FILTER_LINEAR;
+        gWhitePanelTex.Delayed = 1;
+        u32 *dst = (u32 *)gWhitePanelTex.Mem;
+        for (int i = 0; i < 64 * 64; i++) {
+            u32 a = ((u32)gPanelAlphaMask[i] * 128u) >> 4;
+            dst[i] = 0x00FFFFFFu | (a << 24);
+        }
+    }
+}
+
+static u64 panelTint(u64 c)
+{
+    int r = (c & 255), g = ((c >> 8) & 255), b = ((c >> 16) & 255), a = ((c >> 24) & 255);
+    return rgba((r + 1) >> 1, (g + 1) >> 1, (b + 1) >> 1, a);
+}
 
 static GSTEXTURE *panelTexture(u64 a, u64 b)
 {
     int i, x, y, slot = -1;
-    for (i = 0; i < 24; i++) {
+    initPanelMask();
+    for (i = 0; i < 12; i++) {
         if (panels[i].texture.Mem && panels[i].a == a && panels[i].b == b) {
             panels[i].used = guiFrameId;
             return &panels[i].texture;
@@ -138,7 +187,7 @@ static GSTEXTURE *panelTexture(u64 a, u64 b)
         if (!panels[i].texture.Mem) slot = i;
     }
     if (slot < 0)
-        for (i = 0; i < 24; i++)
+        for (i = 0; i < 12; i++)
             if (panels[i].used < guiFrameId - 2 && (slot < 0 || panels[i].used < panels[slot].used)) slot = i;
     if (slot < 0) return NULL;
     ui_panel *p = &panels[slot];
@@ -151,28 +200,45 @@ static GSTEXTURE *panelTexture(u64 a, u64 b)
     p->texture.Filter = GS_FILTER_LINEAR;
     p->texture.Delayed = 1;
     p->a = a; p->b = b; p->used = guiFrameId;
-    for (y = 0; y < 64; y++) for (x = 0; x < 64; x++) {
-        int sx, sy, coverage = 0, c; u32 pixel = 0;
-        for (sy = 0; sy < 4; sy++) for (sx = 0; sx < 4; sx++) {
-            float fx = x + (sx + 0.5f) / 4.0f, fy = y + (sy + 0.5f) / 4.0f;
-            float dx = fx < 16 ? 16 - fx : (fx > 48 ? fx - 48 : 0);
-            float dy = fy < 16 ? 16 - fy : (fy > 48 ? fy - 48 : 0);
-            if (dx * dx + dy * dy <= 256.0f) coverage++;
+
+    /* Precompute 127-entry diagonal gradient LUT: zero floats, zero divisions in 64x64 loop */
+    u32 gradRGB[127];
+    u8 gradA[127];
+    int ar = a & 255, ag = (a >> 8) & 255, ab = (a >> 16) & 255, aa = (a >> 24) & 255;
+    int br = b & 255, bg = (b >> 8) & 255, bb = (b >> 16) & 255, ba = (b >> 24) & 255;
+    for (int d = 0; d < 127; d++) {
+        int inv = 126 - d;
+        int r = (ar * inv + br * d) / 126;
+        int g = (ag * inv + bg * d) / 126;
+        int bl = (ab * inv + bb * d) / 126;
+        gradRGB[d] = (u32)r | ((u32)g << 8) | ((u32)bl << 16);
+        gradA[d] = (u8)((aa * inv + ba * d) / 126);
+    }
+    u32 *dst = (u32 *)p->texture.Mem;
+    for (y = 0; y < 64; y++) {
+        const u8 *maskRow = gPanelAlphaMask + y * 64;
+        u32 *dstRow = dst + y * 64;
+        for (x = 0; x < 64; x++) {
+            int d = x + y;
+            u32 alpha = ((u32)gradA[d] * (u32)maskRow[x]) >> 4;
+            dstRow[x] = gradRGB[d] | (alpha << 24);
         }
-        for (c = 0; c < 4; c++) {
-            int av = (a >> (c * 8)) & 255, bv = (b >> (c * 8)) & 255;
-            int value = (av * (126 - x - y) + bv * (x + y)) / 126;
-            if (c == 3) value = value * coverage / 16;
-            pixel |= (u32)value << (c * 8);
-        }
-        ((u32 *)p->texture.Mem)[y * 64 + x] = pixel;
     }
     return &p->texture;
 }
 
 static void gradientPanel(int x, int y, int w, int h, int radius, u64 a, u64 b)
 {
-    GSTEXTURE *t = panelTexture(a, b);
+    GSTEXTURE *t;
+    u64 tint;
+    if (a == b) {
+        initPanelMask();
+        t = gWhitePanelTex.Mem ? &gWhitePanelTex : NULL;
+        tint = panelTint(a);
+    } else {
+        t = panelTexture(a, b);
+        tint = gDefaultCol;
+    }
     int i, j, rx = rmWideScale(radius);
     if (rx * 2 > w) rx = w / 2;
     if (radius * 2 > h) radius = h / 2;
@@ -185,7 +251,7 @@ static void gradientPanel(int x, int y, int w, int h, int radius, u64 a, u64 b)
         q.ul.x = rmScaleX(xs[i]); q.br.x = rmScaleX(xs[i + 1]);
         q.ul.y = rmScaleY(ys[j]); q.br.y = rmScaleY(ys[j + 1]);
         q.ul.u = uv[i]; q.br.u = uv[i + 1]; q.ul.v = uv[j]; q.br.v = uv[j + 1];
-        q.txt = t; q.color = gDefaultCol; rmDrawQuad(&q);
+        q.txt = t; q.color = tint; rmDrawQuad(&q);
     }
 }
 
@@ -243,6 +309,24 @@ static void text(int x, int y, int width, const char *value, u64 color, int outl
     textLines(x, y, width, value, color, outline, 3);
 }
 
+/* Cached corner-inset LUTs (eliminates per-frame sqrtf calls in rounded covers) */
+static float cornerInsetFor(int radius, int bandIdx)
+{
+    static float lut6[3], lut8[4], lut10[5];
+    static int ready = 0;
+    if (!ready) {
+        for (int i = 0; i < 3; i++) { float d = 6.0f - (i * 2.0f + 1.0f); lut6[i] = 6.0f - sqrtf(fmaxf(0.0f, 36.0f - d * d)); }
+        for (int i = 0; i < 4; i++) { float d = 8.0f - (i * 2.0f + 1.0f); lut8[i] = 8.0f - sqrtf(fmaxf(0.0f, 64.0f - d * d)); }
+        for (int i = 0; i < 5; i++) { float d = 10.0f - (i * 2.0f + 1.0f); lut10[i] = 10.0f - sqrtf(fmaxf(0.0f, 100.0f - d * d)); }
+        ready = 1;
+    }
+    if (radius == 6 && bandIdx >= 0 && bandIdx < 3) return lut6[bandIdx];
+    if (radius == 8 && bandIdx >= 0 && bandIdx < 4) return lut8[bandIdx];
+    if (radius == 10 && bandIdx >= 0 && bandIdx < 5) return lut10[bandIdx];
+    float d = (float)radius - (bandIdx * 2.0f + 1.0f);
+    return (float)radius - sqrtf(fmaxf(0.0f, (float)(radius * radius) - d * d));
+}
+
 /* Crop-to-fill with rounded corners; UVs stay inside the texture. */
 static void picture(GSTEXTURE *t, int x, int y, int w, int h, int radius, int crop, u64 tint)
 {
@@ -266,20 +350,26 @@ static void picture(GSTEXTURE *t, int x, int y, int w, int h, int radius, int cr
         q.color = tint; q.txt = t; rmDrawQuad(&q);
         return;
     }
+    float invW = uw / (float)w, invH = vh / (float)h;
     for (row = 0; row < h;) {
-        float band = 2.0f, inset = 0, d;
+        float band = 2.0f, inset = 0;
         rm_quad_t q;
         if (row >= radius && row < h - radius) band = h - 2 * radius;
         else {
             if (row < radius && row + band > radius) band = radius - row;
             else if (row + band > h) band = h - row;
-            d = row < radius ? radius - (row + band * 0.5f) : (row + band * 0.5f) - (h - radius);
-            inset = radius - sqrtf(fmaxf(0.0f, (float)(radius * radius) - d * d));
+            if (band == 2.0f) {
+                int idx = (row < radius) ? ((int)row / 2) : ((int)(h - row - 2) / 2);
+                inset = cornerInsetFor(radius, idx);
+            } else {
+                float d = row < radius ? radius - (row + band * 0.5f) : (row + band * 0.5f) - (h - radius);
+                inset = radius - sqrtf(fmaxf(0.0f, (float)(radius * radius) - d * d));
+            }
         }
         q.ul.x = (x + inset) * sx; q.ul.y = (y + row) * sy;
         q.br.x = (x + w - inset) * sx; q.br.y = (y + row + band) * sy;
-        q.ul.u = u + uw * inset / w; q.br.u = u + uw * (w - inset) / w;
-        q.ul.v = v + vh * row / h; q.br.v = v + vh * (row + band) / h;
+        q.ul.u = u + inset * invW; q.br.u = u + (w - inset) * invW;
+        q.ul.v = v + row * invH; q.br.v = v + (row + band) * invH;
         q.color = tint; q.txt = t; rmDrawQuad(&q); row += band;
     }
 }
@@ -292,16 +382,6 @@ static void contain(GSTEXTURE *t, int x, int y, int w, int h)
     if (tw * h > th * w) { th = th * w / tw; tw = w; }
     else { tw = tw * h / th; th = h; }
     rmDrawPixmap(t, x + (w - tw) / 2, y + (h - th) / 2, ALIGN_NONE, tw, th, SCALING_NONE, gDefaultCol);
-}
-
-static void rotatingDisc(GSTEXTURE *t, int x, int y, int w, int h)
-{
-    if (!t || !t->Mem || !t->Width || !t->Height) return;
-    int tw = rmWideScale((int)t->Width), th = t->Height;
-    if (tw * h > th * w) { th = th * w / tw; tw = w; }
-    else { tw = tw * h / th; th = h; }
-    float seconds = fmodf((float)clock() / CLOCKS_PER_SEC, 60.0f);
-    rmDrawRotatedPixmap(t, x + (w - tw) / 2, y + (h - th) / 2, tw, th, seconds * 0.20943951f, gDefaultCol);
 }
 
 static GSTEXTURE *gLastBgTex = NULL;
@@ -407,7 +487,8 @@ void modernUIGetSelectedArt(menu_list_t *selected, GSTEXTURE **outCov, GSTEXTURE
         if (t && t->Mem) *outBg = t;
     }
     if (outDisc) {
-        GSTEXTURE *t = texture(r, 3);
+        /* Never queue _ICO on game switch; use cached disc if present (3D opens disc on demand) */
+        GSTEXTURE *t = texturePeek(r, 3);
         if (t && t->Mem) *outDisc = t;
     }
 }
@@ -453,15 +534,206 @@ static void coverColors(ui_art_record *r, GSTEXTURE *t, u64 colors[2])
     colors[0] = r->colors[0]; colors[1] = r->colors[1];
 }
 
+static GSTEXTURE gFavStarTex;
+static int gFavStarReady = 0;
+
+static GSTEXTURE *favStarTexture(void)
+{
+    if (gFavStarReady && gFavStarTex.Mem)
+        return &gFavStarTex;
+    memset(&gFavStarTex, 0, sizeof(gFavStarTex));
+    gFavStarTex.Mem = memalign(128, 16 * 16 * 4);
+    if (!gFavStarTex.Mem)
+        return NULL;
+    gFavStarTex.Width = 16;
+    gFavStarTex.Height = 16;
+    gFavStarTex.PSM = GS_PSM_CT32;
+    gFavStarTex.Filter = GS_FILTER_LINEAR;
+    gFavStarTex.Delayed = 1;
+
+    /* 4x4 supersampled 5-pointed star in white + alpha for hardware tinting */
+    float vx[10], vy[10];
+    for (int k = 0; k < 10; k++) {
+        float ang = -1.5707963f + (float)k * 0.6283185f;
+        float rad = (k & 1) ? 2.9f : 7.2f;
+        vx[k] = 8.0f + cosf(ang) * rad;
+        vy[k] = 8.2f + sinf(ang) * rad;
+    }
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            int cov = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    float px = (float)x + ((float)sx + 0.5f) * 0.25f;
+                    float py = (float)y + ((float)sy + 0.5f) * 0.25f;
+                    int inside = 0;
+                    for (int i = 0, j = 9; i < 10; j = i++) {
+                        if (((vy[i] > py) != (vy[j] > py)) &&
+                            (px < (vx[j] - vx[i]) * (py - vy[i]) / (vy[j] - vy[i]) + vx[i]))
+                            inside = !inside;
+                    }
+                    if (inside)
+                        cov++;
+                }
+            }
+            u32 a = (u32)(cov * 128 / 16);
+            ((u32 *)gFavStarTex.Mem)[y * 16 + x] = a ? (0x00FFFFFFu | (a << 24)) : 0u;
+        }
+    }
+    rmInvalidateTexture(&gFavStarTex);
+    gFavStarReady = 1;
+    return &gFavStarTex;
+}
+
+static void drawFavStar(int x, int y, int size, u64 color)
+{
+    GSTEXTURE *st = favStarTexture();
+    if (!st || !st->Mem)
+        return;
+    u64 tint = rgba((color & 255) / 2, ((color >> 8) & 255) / 2, ((color >> 16) & 255) / 2, (color >> 24) & 255);
+    rmDrawPixmap(st, x, y, ALIGN_NONE, rmWideScale(size), size, SCALING_NONE, tint);
+}
+
+static void buildFavoritesPath(char *out, size_t outSz, int usbFallback)
+{
+    if (usbFallback) {
+        snprintf(out, outSz, "mass0:/favorites.cfg");
+        return;
+    }
+    const char *dir = configGetDir();
+    if (!dir || !*dir) {
+        snprintf(out, outSz, "mc0:OPL/favorites.cfg");
+        return;
+    }
+    size_t len = strlen(dir);
+    char last = dir[len - 1];
+    if (last == '/' || last == '\\' || last == ':')
+        snprintf(out, outSz, "%sfavorites.cfg", dir);
+    else
+        snprintf(out, outSz, "%s/favorites.cfg", dir);
+}
+
+void modernUILoadFavorites(void)
+{
+    gFavoriteCount = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        char path[256];
+        buildFavoritesPath(path, sizeof(path), attempt);
+        config_set_t *cfg = configAlloc(0, NULL, path);
+        if (!cfg)
+            continue;
+        int ok = configRead(cfg);
+        if (ok) {
+            for (struct config_value_t *p = cfg->head; p && gFavoriteCount < MAX_UI_FAVORITES; p = p->next) {
+                if (!p->key[0] || p->key[0] == '#' || p->val[0] == '0')
+                    continue;
+                snprintf(gFavoriteIds[gFavoriteCount++], sizeof(gFavoriteIds[0]), "%s", p->key);
+            }
+            configFree(cfg);
+            if (gFavoriteCount > 0)
+                break;
+        } else {
+            configFree(cfg);
+        }
+    }
+}
+
+static void modernUISaveFavorites(void)
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        char path[256];
+        buildFavoritesPath(path, sizeof(path), attempt);
+        config_set_t *cfg = configAlloc(0, NULL, path);
+        if (!cfg)
+            continue;
+        for (int i = 0; i < gFavoriteCount; i++)
+            configSetInt(cfg, gFavoriteIds[i], 1);
+        cfg->modified = 1;
+        int ok = configWrite(cfg);
+        configFree(cfg);
+        if (ok)
+            break;
+    }
+}
+
+int modernUIIsFavorite(const char *startup)
+{
+    if (!startup || !*startup)
+        return 0;
+    char key[32];
+    snprintf(key, sizeof(key), "%.31s", startup);
+    for (int i = 0; i < gFavoriteCount; i++) {
+        if (strcasecmp(gFavoriteIds[i], key) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int modernUIToggleFavorite(const char *startup)
+{
+    if (!startup || !*startup)
+        return 0;
+    char key[32];
+    snprintf(key, sizeof(key), "%.31s", startup);
+    for (int i = 0; i < gFavoriteCount; i++) {
+        if (strcasecmp(gFavoriteIds[i], key) == 0) {
+            for (int j = i; j + 1 < gFavoriteCount; j++)
+                memcpy(gFavoriteIds[j], gFavoriteIds[j + 1], sizeof(gFavoriteIds[0]));
+            gFavoriteCount--;
+            modernUISaveFavorites();
+            return 0;
+        }
+    }
+    if (gFavoriteCount < MAX_UI_FAVORITES) {
+        snprintf(gFavoriteIds[gFavoriteCount++], sizeof(gFavoriteIds[0]), "%s", key);
+        modernUISaveFavorites();
+        return 1;
+    }
+    return 0;
+}
+
+void modernUISetSearchBadge(const char *query, int matchIndex, int matchTotal)
+{
+    if (query && *query) {
+        snprintf(gSearchQueryBadge, sizeof(gSearchQueryBadge), "%s", query);
+        gSearchMatchIdx = matchIndex;
+        gSearchMatchTotal = matchTotal;
+    } else {
+        modernUIClearSearchBadge();
+    }
+}
+
+void modernUIClearSearchBadge(void)
+{
+    gSearchQueryBadge[0] = '\0';
+    gSearchMatchIdx = 0;
+    gSearchMatchTotal = 0;
+}
+
+int modernUIHasSearchBadge(void)
+{
+    return gSearchQueryBadge[0] != '\0';
+}
+
+int modernUIInfoGetFullscreen(void)
+{
+    return gInfoFullscreenShot;
+}
+
+void modernUIInfoCloseFullscreen(void)
+{
+    gInfoFullscreenShot = 0;
+}
+
 static int barFont = FNT_DEFAULT;
 static int barWidth(const char *s) { return rmUnScaleX(fntCalcDimensions(barFont, s)); }
 
 /* Full-width editorial top bar with live Ouroboros emblem + device tabs + counter. */
 static void libraryTopBar(menu_list_t *first, menu_list_t *selected, int currentIdx, int totalCount, int hasBg)
 {
-    menu_list_t *tabs[MODE_COUNT + 4], *p;
-    const char *labels[MODE_COUNT + 4];
-    int n = 0, i, x = 52, haveBDM = 0, haveHDD = 0, haveETH = 0, haveAPP = 0;
+    menu_list_t *tabs[MODE_COUNT + 5], *p;
+    const char *labels[MODE_COUNT + 5];
+    int n = 0, i, x = 48, haveBDM = 0, haveHDD = 0, haveETH = 0, haveAPP = 0, havePOPS = 0;
 
     for (p = first; p && n < MODE_COUNT; p = p->next) {
         item_list_t *list = p->item->userdata;
@@ -472,12 +744,14 @@ static void libraryTopBar(menu_list_t *first, menu_list_t *selected, int current
             if (list->mode == HDD_MODE) haveHDD = 1;
             if (list->mode == ETH_MODE) haveETH = 1;
             if (list->mode == APP_MODE) haveAPP = 1;
+            if (list->mode == POPS_MODE) havePOPS = 1;
         }
     }
     if (!haveBDM) { tabs[n] = NULL; labels[n++] = "USB"; }
     if (!haveHDD) { tabs[n] = NULL; labels[n++] = "HDD"; }
     if (!haveETH) { tabs[n] = NULL; labels[n++] = "SMB"; }
     if (!haveAPP) { tabs[n] = NULL; labels[n++] = "APPS"; }
+    if (!havePOPS) { tabs[n] = NULL; labels[n++] = "PS1"; }
 
     u64 barBg = hasBg ? rgba(5, 6, 8, 114) : railColor();
     u64 barLine = hasBg ? rgba(255, 255, 255, 20) : hairlineColor();
@@ -486,26 +760,81 @@ static void libraryTopBar(menu_list_t *first, menu_list_t *selected, int current
 
     solid(0, 0, 640, 48, barBg);
     solid(0, 48, 640, 1, barLine);
-    ouroborosDrawBadge(26, 24, 24, 128);
+    ouroborosDrawBadge(24, 24, 24, 128);
 
     for (i = 0; i < n; i++) {
-        int tw = barWidth(labels[i]) + 20;
-        if (x + tw > 532) break;
+        int tw = barWidth(labels[i]) + 16;
+        if (x + tw > 516) break;
         int isSel = (tabs[i] == selected);
         int enabled = tabs[i] && tabs[i]->item->visible;
         if (isSel) {
-            solid(x + 8, 46, tw - 16, 2, accentColor());
+            solid(x + 6, 46, tw - 12, 2, accentColor());
         }
         u64 ink = isSel ? activeInk : (enabled ? activeInk : idleInk);
         fntRenderString(barFont, x + tw / 2, 16, ALIGN_HCENTER, 0, 0, labels[i], textTint(ink));
         x += tw;
     }
 
+    int rightEdge = 616;
     if (totalCount > 0) {
         char counter[32];
         snprintf(counter, sizeof(counter), "%02d / %02d", currentIdx + 1, totalCount);
         int cw = barWidth(counter);
-        fntRenderString(barFont, 616 - cw, 16, ALIGN_NONE, 0, 0, counter, textTint(idleInk));
+        fntRenderString(barFont, rightEdge - cw, 16, ALIGN_NONE, 0, 0, counter, textTint(idleInk));
+        rightEdge -= cw + 12;
+    }
+
+    /* Live SMB connection indicator pill in top bar whenever SMB is enabled */
+    if (gETHStartMode != START_MODE_DISABLED) {
+        int smbOk = (gNetworkStartup == 0);
+        const char *smbLbl = smbOk ? "SMB" : "SMB OFF";
+        int pw = barWidth(smbLbl) + 22;
+        int px = rightEdge - pw;
+        if (px > x + 6) {
+            u64 dotCol = smbOk ? rgba(48, 204, 114, 128) : rgba(224, 68, 72, 128);
+            u64 bgPill = smbOk ? rgba(16, 42, 28, 120) : rgba(48, 18, 22, 120);
+            panel(px, 13, pw, 22, 6, bgPill);
+            panel(px + 6, 21, rmWideScale(6), 6, 3, dotCol);
+            fntRenderString(barFont, px + 16, 16, ALIGN_NONE, 0, 0, smbLbl, textTint(smbOk ? rgba(196, 246, 214, 128) : rgba(248, 196, 198, 128)));
+            rightEdge = px - 8;
+        }
+    }
+
+    /* Discreet USB controller badge (polled every 30 frames = 0% CPU overhead) */
+    {
+        static int usbPadConnected = 0;
+        static unsigned nextUsbCheck = 0;
+        if ((unsigned)guiFrameId >= nextUsbCheck) {
+            usb_player_info devs[6];
+            int cnt = usbPlayersCollect(devs);
+            usbPadConnected = 0;
+            for (int d = 0; d < cnt; d++) {
+                if (devs[d].source != 2) { usbPadConnected = 1; break; }
+            }
+            nextUsbCheck = (unsigned)guiFrameId + 30;
+        }
+        if (usbPadConnected) {
+            const char *padLbl = "USB PAD";
+            int pw = barWidth(padLbl) + 16;
+            int px = rightEdge - pw;
+            if (px > x + 6) {
+                panel(px, 13, pw, 22, 6, focusColor());
+                fntRenderString(barFont, px + pw / 2, 16, ALIGN_HCENTER, 0, 0, padLbl, textTint(accentColor()));
+                rightEdge = px - 8;
+            }
+        }
+    }
+
+    /* Active Favorites-Only Filter gold pill in top bar */
+    if (gFavOnlyFilter) {
+        const char *favLbl = uiIsPt() ? "FAV" : "FAV";
+        int pw = barWidth(favLbl) + rmWideScale(12) + 16;
+        int px = rightEdge - pw;
+        if (px > x + 6) {
+            panel(px, 13, pw, 22, 6, rgba(46, 36, 12, 124));
+            drawFavStar(px + 6, 18, 11, rgba(246, 206, 86, 128));
+            fntRenderString(barFont, px + rmWideScale(11) + 10, 16, ALIGN_NONE, 0, 0, favLbl, textTint(rgba(250, 218, 112, 128)));
+        }
     }
 }
 
@@ -722,18 +1051,39 @@ void modernUIHelp(const char *value)
 
 void modernUISetToast(int saved)
 {
+    toastCustom[0] = '\0';
     toastSaved = saved;
     toastUntil = clock() + 3 * CLOCKS_PER_SEC;
 }
 
-void modernUIClearToast(void) { toastUntil = 0; }
+void modernUISetToastMsg(const char *msg, int ok)
+{
+    if (msg && *msg) {
+        snprintf(toastCustom, sizeof(toastCustom), "%s", msg);
+    } else {
+        toastCustom[0] = '\0';
+    }
+    toastSaved = ok;
+    toastUntil = clock() + 3 * CLOCKS_PER_SEC;
+}
+
+void modernUISetLetterBadge(char letter)
+{
+    letterBadgeChar = letter;
+    letterBadgeUntil = clock() + (CLOCKS_PER_SEC * 9) / 10;
+}
+
+void modernUIClearToast(void) { toastUntil = 0; toastCustom[0] = '\0'; }
 
 void modernUIDrawToast(void)
 {
     if (!toastUntil || clock() >= toastUntil) return;
     floatingPanel(112, 368, 416, 56);
     solid(120, 380, 3, 32, toastSaved ? accentColor() : rgba(214, 48, 60, 128));
-    text(320, 386, 384, toastSaved ? (uiIsPt() ? "Alterações salvas" : "Settings saved") : (uiIsPt() ? "Falha ao salvar. Confira o dispositivo." : "Save failed. Check your device."), inkColor(), 0);
+    const char *msg = toastCustom[0] ? toastCustom
+        : (toastSaved ? (uiIsPt() ? "Alterações salvas" : "Settings saved")
+                      : (uiIsPt() ? "Falha ao salvar. Confira o dispositivo." : "Save failed. Check your device."));
+    text(320, 386, 384, msg, inkColor(), 0);
 }
 
 static const char *usbPlayerName(unsigned vid, unsigned pid)
@@ -751,13 +1101,27 @@ static const char *usbPlayerName(unsigned vid, unsigned pid)
     if (vid == 0x2dc8) {
         if (pid == 0x310a) return "8BitDo Ultimate 2C";
         if (pid == 0x310b) return "8BitDo Arcade Leverless";
+        if (pid == 0x3106 || pid == 0x3107 || pid == 0x3016) return "8BitDo Ultimate";
+        if (pid == 0x6003 || pid == 0x6006) return "8BitDo Pro 2";
+        if (pid == 0x6001 || pid == 0x6101) return "8BitDo SN30 Pro";
         return "8BitDo XInput USB";
     }
     if (vid == 0x2345) return pid == 0xe02f ? "Machenike G5 Pro" : "Machenike XInput";
-    if (vid == 0x045e) return "Microsoft Xbox 360 / XInput";
+    if (vid == 0x045e) {
+        if (pid == 0x028e || pid == 0x028f || pid == 0x0719) return "Microsoft Xbox 360";
+        if (pid == 0x0b12 || pid == 0x0b13) return "Microsoft Xbox Series";
+        if (pid == 0x02d1 || pid == 0x02dd || pid == 0x02ea) return "Microsoft Xbox One";
+        return "Microsoft Xbox XInput";
+    }
     if (vid == 0x046d) return pid == 0xc21f ? "Logitech F710" : "Logitech F310 / XInput";
-    if (vid == 0x3537) return "GameSir XInput";
-    if (vid == 0x37d7) return "Flydigi XInput";
+    if (vid == 0x3537) {
+        if (pid == 0x1041 || pid == 0x1042) return "GameSir Nova Lite";
+        if (pid == 0x1002 || pid == 0x1003) return "GameSir G7";
+        return "GameSir XInput";
+    }
+    if (vid == 0x37d7) return "Flydigi Vader / Direwolf";
+    if (vid == 0x2f24 || vid == 0x352d) return "GuliKit KingKong";
+    if (vid == 0x2563) return "Redragon / ShanWan XInput";
     if (vid == 0x24c6 || vid == 0x20d6) return "PowerA XInput";
     if (vid == 0x0e6f) return "PDP XInput";
     if (vid == 0x0f0d) return "Hori XInput";
@@ -925,15 +1289,25 @@ int modernUIColorPicker(int current)
 static void emptyLibrary(menu_list_t *first, menu_list_t *selected, item_list_t *list)
 {
     int apps = list && list->mode == APP_MODE;
+    int pops = list && list->mode == POPS_MODE;
     int pt = uiIsPt();
     modernUIBackground();
     libraryTopBar(first, selected, 0, 0, 0);
     ouroborosDrawBadge(320, 152, 72, 128);
-    text(320, 212, 480, apps ? (pt ? "Nenhum aplicativo encontrado" : "No applications found") : (pt ? "Nenhum jogo encontrado" : "No games found"), inkColor(), 0);
-    const char *hint = apps ? (pt ? "Adicione aplicativos e atualize a lista." : "Add applications and refresh the list.")
-        : (list && list->mode == ETH_MODE) ? (pt ? "Confira a conexão de rede e a pasta compartilhada." : "Check your network connection and shared folder.")
-        : (pt ? "Verifique o dispositivo conectado e as pastas CD/DVD." : "Check your connected device and CD/DVD folders.");
-    text(320, 252, 464, hint, mutedInkColor(), 0);
+    const char *heading = apps
+        ? (pt ? "Nenhum aplicativo encontrado" : "No applications found")
+        : pops
+            ? (pt ? "Nenhum jogo de PS1 encontrado" : "No PS1 games found")
+            : (pt ? "Nenhum jogo encontrado" : "No games found");
+    text(320, 212, 480, heading, inkColor(), 0);
+    const char *hint = apps
+        ? (pt ? "Adicione aplicativos na pasta APPS/ e atualize a lista." : "Add applications to APPS/ and refresh the list.")
+        : pops
+            ? (pt ? "Coloque jogos .VCD e POPSTARTER.ELF na pasta POPS/." : "Place .VCD games and POPSTARTER.ELF in the POPS/ folder.")
+            : (list && list->mode == ETH_MODE)
+                ? (pt ? "Confira a conexão de rede e a pasta compartilhada." : "Check your network connection and shared folder.")
+                : (pt ? "Verifique o dispositivo conectado e as pastas CD/DVD." : "Check your connected device and CD/DVD folders.");
+    text(320, 252, 484, hint, mutedInkColor(), 0);
     text(320, 304, 464, selected && selected->item ? menuItemGetText(selected->item) : (pt ? "Ative um dispositivo nas configurações." : "Enable a device in Settings."), accentColor(), 0);
     solid(0, 440, 640, 40, railColor());
     solid(0, 440, 640, 1, hairlineColor());
@@ -969,53 +1343,72 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     if ((unsigned)guiFrameId >= nextCacheAttempt) {
         int created = 0;
         for (k = 0; k < 4; k++) if (!art[k]) {
-            art[k] = cacheInitCache(k >= 2 ? -22 : -21, "ART", 1, patterns[k], k == 0 ? 11 : 2);
+            int slots = (k == 0) ? 14 : (k == 1 ? 3 : (k == 2 ? 4 : 2));
+            art[k] = cacheInitCache(k >= 2 ? -22 : -21, "ART", 1, patterns[k], slots);
             if (art[k]) created = 1;
         }
         if (created) modernUIReset();
         nextCacheAttempt = (unsigned)guiFrameId + 120;
     }
 
-    for (p = selected->item->submenu; p; p = p->next) {
-        if (p == item) currentIdx = totalCount;
-        totalCount++;
+    /* O(1) cached game counter (respects Favorites-Only filter too!) */
+    static submenu_list_t *cachedSubmenu = NULL, *cachedItem = NULL;
+    static int cachedIdx = 0, cachedTotal = 0, cachedFavMode = -1;
+    if (cachedSubmenu != selected->item->submenu || cachedItem != item || cachedFavMode != gFavOnlyFilter) {
+        cachedTotal = 0;
+        cachedIdx = 0;
+        for (p = selected->item->submenu; p; p = p->next) {
+            if (gFavOnlyFilter && list && list->itemGetStartup) {
+                const char *sid = list->itemGetStartup(list, p->item.id);
+                if (!sid || !modernUIIsFavorite(sid)) continue;
+            }
+            if (p == item) cachedIdx = cachedTotal;
+            cachedTotal++;
+        }
+        cachedSubmenu = selected->item->submenu;
+        cachedItem = item;
+        cachedFavMode = gFavOnlyFilter;
     }
+    currentIdx = cachedIdx;
+    totalCount = cachedTotal;
 
-    /* Non-blocking prioritized art loading for real PS2 USB 1.1 / SMB:
-     * While scrolling (guiInactiveFrames < 8), only display already-cached textures
-     * (0 I/O stalls -> locked 60fps scrolling). Once cursor rests, load strictly
-     * one asset at a time: Cover -> BG -> Logo -> Visible Thumbs.
+    /* Strict priority waterfall (I/O thread at priority 33 < GUI 31, zero frame drops!):
+     * 1. Selected Cover queues IMMEDIATELY at 1 idle frame (~16ms)
+     * 2. Selected BG queues right after Cover settles (never competes with Cover!)
+     * 3. Selected Logo queues right after BG settles
+     * 4. Side thumbnail strip prefetches only after 12 idle frames (~200ms) so fast scrolling
+     *    NEVER gets stuck behind a slow USB 1.1 / SMB thumbnail read!
      */
     r = record(list, item);
-    int canLoad = (guiInactiveFrames >= 8);
-    cover = texturePeek(r, 0);
-    bg    = texturePeek(r, 1);
-    logo  = texturePeek(r, 2);
-    if (canLoad) {
-        if (!artSlotSettled(r, 0)) {
-            if (!artQueueBusy()) cover = texture(r, 0);
-        } else if (!artSlotSettled(r, 1)) {
-            if (!artQueueBusy()) bg = texture(r, 1);
-        } else if (!artSlotSettled(r, 2)) {
-            if (!artQueueBusy()) logo = texture(r, 2);
-        }
-    }
+    int canLoadCover = (guiInactiveFrames >= 1);
+    int canLoadBg    = (guiInactiveFrames >= 2 && artSlotSettled(r, 0));
+    int canLoadLogo  = (guiInactiveFrames >= 2 && artSlotSettled(r, 0) && artSlotSettled(r, 1));
+    int canLoadThumb = (guiInactiveFrames >= 12);
+    cover = canLoadCover ? texture(r, 0) : texturePeek(r, 0);
+    bg    = canLoadBg    ? texture(r, 1) : texturePeek(r, 1);
+    logo  = canLoadLogo  ? texture(r, 2) : texturePeek(r, 2);
     int hasBg = (bg && bg->Mem) ? 1 : 0;
 
-    /* 1. Full-bleed clean backdrop with safe fade-in (never holds stale/freed prevBgTex across devices!) */
+    /* 1. Full-bleed clean backdrop with snappy 50ms fade-in */
     if (bg != gLastBgTex) {
         gLastBgTex = bg;
-        gBgFadeAlpha = hasBg ? 20 : 128;
+        gBgFadeAlpha = hasBg ? 48 : 128;
     }
     if (gBgFadeAlpha < 128) {
-        gBgFadeAlpha += 14;
+        gBgFadeAlpha += 28;
         if (gBgFadeAlpha > 128) gBgFadeAlpha = 128;
     }
 
-    modernUIBackground();
+    /* Single-pass opaque hardware-darkened backdrop when settled (3x less GS fillrate!) */
     if (hasBg) {
-        picture(bg, 0, 0, 640, 480, 0, 1, rgba(128, 128, 128, gBgFadeAlpha));
-        rmDrawRect(0, 0, 640, 480, rgba(5, 6, 8, 66));
+        if (gBgFadeAlpha >= 128) {
+            picture(bg, 0, 0, 640, 480, 0, 1, rgba(64, 66, 72, 128));
+        } else {
+            int lum = 5 + (gBgFadeAlpha * 59) / 128;
+            picture(bg, 0, 0, 640, 480, 0, 1, rgba(lum, lum + 1, lum + 5, 128));
+        }
+    } else {
+        modernUIBackground();
     }
 
     /* 2. Editorial Full-Width Top Bar */
@@ -1033,15 +1426,39 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
     if (fabsf(heroSlideY) < 0.35f) heroSlideY = 0.0f;
     int hs = (int)(heroSlideY + (heroSlideY >= 0 ? 0.5f : -0.5f));
 
-    /* 3. Left Vertical Thumbnail Strip (up to 5 covers) */
-    p = item;
-    for (i = 0; i < 2 && p->prev; i++) p = p->prev;
-    for (i = 0; i < 5 && p; i++, p = p->next) thumbs[i] = p;
+    /* 3. Left Vertical Thumbnail Strip (up to 5 covers, respecting Favorites-Only filter) */
+    {
+        submenu_list_t *prevs[2] = {NULL, NULL};
+        int nPrev = 0;
+        for (p = item->prev; p && nPrev < 2; p = p->prev) {
+            if (gFavOnlyFilter && list && list->itemGetStartup) {
+                const char *sid = list->itemGetStartup(list, p->item.id);
+                if (!sid || !modernUIIsFavorite(sid)) continue;
+            }
+            prevs[nPrev++] = p;
+        }
+        i = 0;
+        for (int k2 = nPrev - 1; k2 >= 0; k2--) thumbs[i++] = prevs[k2];
+        thumbs[i++] = item;
+        for (p = item->next; p && i < 5; p = p->next) {
+            if (gFavOnlyFilter && list && list->itemGetStartup) {
+                const char *sid = list->itemGetStartup(list, p->item.id);
+                if (!sid || !modernUIIsFavorite(sid)) continue;
+            }
+            thumbs[i++] = p;
+        }
+    }
     int thumbCount = i;
-    int heroSettled = canLoad && artSlotSettled(r, 0) && artSlotSettled(r, 1) && artSlotSettled(r, 2);
+    int heroSettled = canLoadThumb && artSlotSettled(r, 0) && artSlotSettled(r, 1) && artSlotSettled(r, 2);
     int queuedThumb = 0;
+    int isPs1Mode = (list && list->mode == POPS_MODE);
+    int ch = isPs1Mode ? 216 : 286;
+    cw = isPs1Mode ? rmWideScale(216) : rmWideScale(204);
+    thumbw = isPs1Mode ? rmWideScale(48) : rmWideScale(52);
+    int thumbh = isPs1Mode ? 48 : 52;
+    int thumbStep = isPs1Mode ? 56 : 60;
     for (i = 0; i < thumbCount; i++) {
-        int ty = 104 + i * 60;
+        int ty = (isPs1Mode ? 114 : 104) + i * thumbStep;
         int tx = 56 - thumbw / 2;
         ui_art_record *tr = record(list, thumbs[i]);
         GSTEXTURE *t = (thumbs[i] == item) ? cover : texturePeek(tr, 0);
@@ -1050,39 +1467,124 @@ void modernUIRender(menu_list_t *first, menu_list_t *selected)
             queuedThumb = 1;
         }
         if (thumbs[i] == item) {
-            panel(tx - 2, ty - 2, thumbw + 4, 56, 8, accentColor());
+            panel(tx - 2, ty - 2, thumbw + 4, thumbh + 4, 8, accentColor());
         } else {
-            panel(tx - 1, ty - 1, thumbw + 2, 54, 7, hasBg ? rgba(255, 255, 255, 32) : hairlineColor());
+            panel(tx - 1, ty - 1, thumbw + 2, thumbh + 2, 7, hasBg ? rgba(255, 255, 255, 32) : hairlineColor());
         }
-        if (t && t->Mem) picture(t, tx, ty, thumbw, 52, 6, 1, gDefaultCol);
+        if (t && t->Mem) picture(t, tx, ty, thumbw, thumbh, 6, 1, gDefaultCol);
         else {
-            panel(tx, ty, thumbw, 52, 6, rowSurfaceColor());
-            text(tx + thumbw / 2, ty + 14, thumbw - 4, "PS2", mutedInkColor(), 0);
+            panel(tx, ty, thumbw, thumbh, 6, rowSurfaceColor());
+            text(tx + thumbw / 2, ty + (thumbh - 22) / 2, thumbw - 4, isPs1Mode ? "PS1" : "PS2", mutedInkColor(), 0);
+        }
+        if (tr && modernUIIsFavorite(tr->startup)) {
+            panel(tx + thumbw - rmWideScale(16), ty + 2, rmWideScale(14), 14, 4, rgba(10, 12, 16, 114));
+            drawFavStar(tx + thumbw - rmWideScale(14), ty + 4, 10, rgba(242, 194, 72, 128));
         }
     }
 
-    /* 4. Large Featured Cover in Center-Left */
-    int cy = 112 + hs;
+    /* 4. Large Featured Cover in Center-Left (1:1 Square for PS1 Jewel Case, 2:3 Tall for PS2 Keep-Case) */
+    int cy = (isPs1Mode ? 147 : 112) + hs;
     {
         u64 colors[2]; coverColors(r, cover, colors);
-        panel(cx, cy + 6, cw, 286, 10, rgba(3, 5, 9, 98));
-        gradientPanel(cx - 2, cy - 2, cw + 4, 290, 10, colors[0], colors[1]);
+        panel(cx, cy + 6, cw, ch, 10, rgba(3, 5, 9, 98));
+        gradientPanel(cx - 2, cy - 2, cw + 4, ch + 4, 10, colors[0], colors[1]);
     }
     if (!cover || !cover->Mem) cover = thmGetTexture(COVER_DEFAULT);
-    picture(cover, cx, cy, cw, 286, 8, 1, gDefaultCol);
+    picture(cover, cx, cy, cw, ch, 8, 1, gDefaultCol);
 
-    /* 5. Right Column: Centered Clear Logo + Title (no spinning disc on main screen) */
+    /* 5. Right Column: Centered Clear Logo + Title + Favorite/Platform Pill + Shortcut Hint */
     int dx = cx + cw + 24;
     int dw = 616 - dx;
+    int pt = uiIsPt();
+    int titleY;
     if (logo && logo->Mem) {
-        contain(logo, dx - 4, 172 + hs, dw + 8, 114);
-        text(dx + dw / 2, 298 + hs, dw, submenuItemGetText(&item->item), hasBg ? rgba(244, 247, 252, 128) : inkColor(), hasBg);
+        contain(logo, dx - 4, 162 + hs, dw + 8, 112);
+        titleY = 286 + hs;
     } else {
-        text(dx + dw / 2, 240 + hs, dw, submenuItemGetText(&item->item), hasBg ? rgba(244, 247, 252, 128) : inkColor(), hasBg);
+        titleY = 228 + hs;
     }
+    text(dx + dw / 2, titleY, dw, submenuItemGetText(&item->item), hasBg ? rgba(244, 247, 252, 128) : inkColor(), hasBg);
+
+    /* Subtle Game ID + Favorite / Last Played / PS1 Pill below title */
+    {
+        int isFav = r && modernUIIsFavorite(r->startup);
+        int isPs1 = (list && list->mode == POPS_MODE);
+        const char *lastPlayedId = NULL;
+        config_set_t *cfgLast = configGetByType(CONFIG_LAST);
+        if (cfgLast) configGetStr(cfgLast, "last_played", &lastPlayedId);
+        int isLastPlayed = (r && r->startup[0] && lastPlayedId && lastPlayedId[0] && strcmp(r->startup, lastPlayedId) == 0);
+
+        int metaY = titleY + 62;
+        if (metaY > 382) metaY = 382;
+        if (isFav || isLastPlayed || isPs1) {
+            char tagTxt[64];
+            if (isFav && isLastPlayed)
+                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "FAVORITO  ·  ÚLTIMO JOGADO" : "FAVORITE  ·  LAST PLAYED");
+            else if (isLastPlayed && isPs1)
+                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "PS1  ·  ÚLTIMO JOGADO" : "PS1  ·  LAST PLAYED");
+            else if (isLastPlayed)
+                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "ÚLTIMO JOGADO" : "LAST PLAYED");
+            else if (isFav && isPs1)
+                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "PS1  ·  FAVORITO" : "PS1  ·  FAVORITE");
+            else if (isFav)
+                snprintf(tagTxt, sizeof(tagTxt), "%s", pt ? "FAVORITO" : "FAVORITE");
+            else
+                snprintf(tagTxt, sizeof(tagTxt), "PLAYSTATION 1  ·  VCD");
+
+            int starExtra = isFav ? (rmWideScale(14) + 6) : 0;
+            int pw = barWidth(tagTxt) + 20 + starExtra;
+            if (pw > dw) pw = dw;
+            int px = dx + (dw - pw) / 2;
+            panel(px, metaY, pw, 22, 6, hasBg ? rgba(12, 14, 19, 114) : rowSurfaceColor());
+            int textX = px + 10;
+            if (isFav) {
+                drawFavStar(textX, metaY + 4, 13, rgba(242, 194, 72, 128));
+                textX += rmWideScale(13) + 6;
+            }
+            u64 badgeInk = isFav ? rgba(246, 206, 98, 128) : accentColor();
+            modernUILabel(barFont, textX, metaY + 3, pw - (textX - px) - 6, tagTxt, textTint(badgeInk));
+        } else if (r && r->startup[0] && (!list || list->mode != APP_MODE)) {
+            fntRenderString(barFont, dx + dw / 2, metaY + 2, ALIGN_HCENTER, 0, 0, r->startup,
+                            textTint(hasBg ? rgba(186, 196, 212, 110) : mutedInkColor()));
+        }
+    }
+
+    /* Discreet shortcut micro-hint above bottom bar */
+    fntRenderString(barFont, dx + dw / 2, 416, ALIGN_HCENTER, 0, 0,
+                    pt ? "L1/R1 A-Z · L2 Só Fav · L3 Fav · R3 Buscar" : "L1/R1 A-Z · L2 Favs · L3 Fav · R3 Search",
+                    textTint(hasBg ? rgba(190, 198, 214, 96) : rgba(118, 128, 146, 112)));
 
     /* 6. Editorial Full-Width Action Bar */
     libraryActionBar(hasBg);
+
+    /* 7. Active Search Pill (R3 cycle / Back clear) */
+    if (gSearchQueryBadge[0]) {
+        char sLbl[112];
+        if (gSearchMatchTotal > 1)
+            snprintf(sLbl, sizeof(sLbl), pt ? "Busca: \"%s\" (%d/%d)  ·  R3 Próx.  ·  Voltar Limpa"
+                                            : "Search: \"%s\" (%d/%d)  ·  R3 Next  ·  Back Clears",
+                     gSearchQueryBadge, gSearchMatchIdx, gSearchMatchTotal);
+        else
+            snprintf(sLbl, sizeof(sLbl), pt ? "Busca: \"%s\" (1/1)  ·  Voltar Limpa"
+                                            : "Search: \"%s\" (1/1)  ·  Back Clears",
+                     gSearchQueryBadge);
+        int sw = barWidth(sLbl) + 24;
+        if (sw > 588) sw = 588;
+        int sx = 616 - sw;
+        floatingPanel(sx, 56, sw, 28);
+        solid(sx, 62, 3, 16, accentColor());
+        modernUILabel(barFont, sx + 12, 62, sw - 20, sLbl, textTint(inkColor()));
+    }
+
+    /* 7. Floating Alphabetical Jump Letter Badge (L1 / R1) */
+    if (letterBadgeChar && letterBadgeUntil && clock() < letterBadgeUntil) {
+        char btxt[2] = { letterBadgeChar, '\0' };
+        int bw = rmWideScale(54), bh = 54;
+        int bx = 320 - bw / 2, by = 66;
+        floatingPanel(bx, by, bw, bh);
+        solid(bx + 10, by + bh - 4, bw - 20, 3, accentColor());
+        fntRenderString(FNT_DEFAULT, 320, by + 16, ALIGN_HCENTER, 0, 0, btxt, textTint(inkColor()));
+    }
 }
 
 static const char *cfgField(config_set_t *cfg, const char *key, const char *fallback)
@@ -1090,6 +1592,62 @@ static const char *cfgField(config_set_t *cfg, const char *key, const char *fall
     const char *v = NULL;
     if (cfg && configGetStr(cfg, key, &v) && v && *v) return v;
     return fallback;
+}
+
+static const char *cfgCleanToken(config_set_t *cfg, const char *key1, const char *key2, char *buf, size_t bufSz)
+{
+    const char *v = NULL;
+    if (cfg && key1 && configGetStr(cfg, key1, &v) && v && *v) {
+        /* ok */
+    } else if (cfg && key2 && configGetStr(cfg, key2, &v) && v && *v) {
+        /* ok */
+    } else {
+        return NULL;
+    }
+    const char *slash = strrchr(v, '/');
+    if (slash && slash[1])
+        v = slash + 1;
+    snprintf(buf, bufSz, "%s", v);
+    return buf[0] ? buf : NULL;
+}
+
+void modernUIInfoToggleFullscreen(menu_list_t *selected)
+{
+    if (gInfoFullscreenShot) {
+        gInfoFullscreenShot = 0;
+        return;
+    }
+    if (!selected || !selected->item || !selected->item->current)
+        return;
+    for (int k = 4; k < 6; k++) {
+        if (!art[k]) art[k] = cacheInitCache(-21, "ART", 1, patterns[k], 2);
+    }
+    ui_art_record *r = record(selected->item->userdata, selected->item->current);
+    GSTEXTURE *s1 = texturePeek(r, 4);
+    GSTEXTURE *s2 = texturePeek(r, 5);
+    if (s1 && s1->Mem)
+        gInfoFullscreenShot = 1;
+    else if (s2 && s2->Mem)
+        gInfoFullscreenShot = 2;
+}
+
+void modernUIInfoStepFullscreen(menu_list_t *selected, int dir)
+{
+    if (!gInfoFullscreenShot || !selected || !selected->item || !selected->item->current)
+        return;
+    ui_art_record *r = record(selected->item->userdata, selected->item->current);
+    GSTEXTURE *s1 = texturePeek(r, 4);
+    GSTEXTURE *s2 = texturePeek(r, 5);
+    int has1 = (s1 && s1->Mem) ? 1 : 0;
+    int has2 = (s2 && s2->Mem) ? 1 : 0;
+    if (has1 && has2) {
+        gInfoFullscreenShot = (gInfoFullscreenShot == 1) ? 2 : 1;
+    } else if (has1) {
+        gInfoFullscreenShot = 1;
+    } else if (has2) {
+        gInfoFullscreenShot = 2;
+    }
+    (void)dir;
 }
 
 /* Dedicated Ouroboros 2.0 Game Info screen matching the rest of the OS */
@@ -1102,15 +1660,43 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
     item_list_t *list = selected->item->userdata;
     const char *title = submenuItemGetText(&item->item);
     const char *startupId = (list && list->itemGetStartup) ? list->itemGetStartup(list, item->item.id) : NULL;
+    int pt = uiIsPt();
 
     /* Lazy-init SCR & SCR2 caches only when Info screen is opened */
     for (int k = 4; k < 6; k++) {
         if (!art[k]) art[k] = cacheInitCache(-21, "ART", 1, patterns[k], 2);
     }
     ui_art_record *r = record(list, item);
-    GSTEXTURE *scr1 = texture(r, 4);
-    GSTEXTURE *scr2 = texture(r, 5);
+    int canLoadScr = (guiInactiveFrames >= 3);
+    GSTEXTURE *scr1 = canLoadScr ? texture(r, 4) : texturePeek(r, 4);
+    GSTEXTURE *scr2 = canLoadScr ? texture(r, 5) : texturePeek(r, 5);
+    int hasScr1 = (scr1 && scr1->Mem) ? 1 : 0;
+    int hasScr2 = (scr2 && scr2->Mem) ? 1 : 0;
 
+    /* Fullscreen Screenshot Lightbox Mode */
+    if (gInfoFullscreenShot > 0) {
+        GSTEXTURE *activeShot = (gInfoFullscreenShot == 2 && hasScr2) ? scr2 : (hasScr1 ? scr1 : (hasScr2 ? scr2 : NULL));
+        int activeIdx = (activeShot == scr2) ? 2 : 1;
+        int totalShots = hasScr1 + hasScr2;
+        if (!activeShot) {
+            gInfoFullscreenShot = 0;
+        } else {
+            modernUIBackground();
+            picture(activeShot, 12, 8, 616, 424, 8, 0, gDefaultCol);
+            solid(0, 440, 640, 40, railColor());
+            solid(0, 440, 640, 1, hairlineColor());
+            char shotMeta[128];
+            snprintf(shotMeta, sizeof(shotMeta), "%s  ·  %s %d / %d",
+                     title, pt ? "Captura" : "Screenshot", (totalShots == 1) ? 1 : activeIdx, totalShots);
+            modernUILabel(barFont, 24, 452, 360, shotMeta, textTint(inkColor()));
+            if (totalShots > 1)
+                buttonHint(RIGHT_ICON, pt ? "Alternar" : "Switch", 392, 448, 118);
+            buttonHint(gSelectButton == KEY_CIRCLE ? CROSS_ICON : CIRCLE_ICON, pt ? "Fechar" : "Close", 516, 448, 108);
+            return;
+        }
+    }
+
+    int isFav = startupId && modernUIIsFavorite(startupId);
     modernUIFrame(title);
     {
         int infoIdx = 0, infoTotal = 0;
@@ -1127,9 +1713,15 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
             snprintf(rightMeta, sizeof(rightMeta), "%02d / %02d", infoIdx + 1, infoTotal);
         else
             rightMeta[0] = 0;
+        int rightX = 616;
         if (rightMeta[0]) {
             int rw = barWidth(rightMeta);
-            fntRenderString(barFont, 616 - rw, 20, ALIGN_NONE, 0, 0, rightMeta, textTint(mutedInkColor()));
+            rightX -= rw;
+            fntRenderString(barFont, rightX, 20, ALIGN_NONE, 0, 0, rightMeta, textTint(mutedInkColor()));
+            rightX -= 10;
+        }
+        if (isFav) {
+            drawFavStar(rightX - rmWideScale(15), 20, 15, rgba(242, 194, 72, 128));
         }
     }
 
@@ -1149,35 +1741,64 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
     const char *developer = cfgField(itemConfig, "Developer", "—");
     const char *desc = cfgField(itemConfig, "Description", NULL);
 
-    /* Left Card: Technical Specs (x=24, y=72, w=316, h=172) */
-    int pt = uiIsPt();
-    modernUIPanel(24, 72, 316, 172);
-    modernUILabel(barFont, 40, 84, 180, pt ? "FICHA TÉCNICA" : "TECHNICAL SPECS", textTint(accentColor()));
-
-    /* Clean dark pills for Media (DVD/CD) and Format (ISO/UL/ZSO) */
-    int pillX = 324;
-    if (*format) {
-        int pw = barWidth(format) + 16;
-        pillX -= pw;
-        panel(pillX, 82, pw, 22, 5, focusColor());
-        fntRenderString(barFont, pillX + pw / 2, 85, ALIGN_HCENTER, 0, 0, format, textTint(inkColor()));
-        pillX -= 8;
+    char playersBuf[32], vmodeBuf[24];
+    const char *players = cfgCleanToken(itemConfig, "PlayersText", "Players", playersBuf, sizeof(playersBuf));
+    const char *vmodeMeta = cfgCleanToken(itemConfig, "VmodeText", "Vmode", vmodeBuf, sizeof(vmodeBuf));
+    if (vmodeMeta) {
+        for (int c = 0; vmodeBuf[c]; c++)
+            if (vmodeBuf[c] >= 'a' && vmodeBuf[c] <= 'z') vmodeBuf[c] -= 32;
     }
-    if (*media) {
-        int pw = barWidth(media) + 16;
+
+    /* Check active per-game features (VMC / GSM / Cheats) */
+    char vmcTmp0[32] = "", vmcTmp1[32] = "";
+    int gsmOn = 0, chtOn = 0;
+    if (itemConfig) {
+        configGetVMC(itemConfig, vmcTmp0, sizeof(vmcTmp0), 0);
+        configGetVMC(itemConfig, vmcTmp1, sizeof(vmcTmp1), 1);
+        configGetInt(itemConfig, CONFIG_ITEM_ENABLEGSM, &gsmOn);
+        configGetInt(itemConfig, CONFIG_ITEM_ENABLECHEAT, &chtOn);
+    }
+    int hasVmc = (vmcTmp0[0] != '\0' || vmcTmp1[0] != '\0');
+
+    /* Left Card: Technical Specs (x=24, y=72, w=316, h=172) */
+    modernUIPanel(24, 72, 316, 172);
+    modernUILabel(barFont, 40, 84, 152, pt ? "FICHA TÉCNICA" : "TECHNICAL SPECS", textTint(accentColor()));
+
+    /* Clean dark pills for Format, Media, Vmode, and active VMC/GSM/CHT */
+    int pillX = 326;
+    const char *pills[5];
+    int pillAccent[5], nPills = 0;
+    if (*format)   { pills[nPills] = format; pillAccent[nPills++] = 1; }
+    if (*media)    { pills[nPills] = media;  pillAccent[nPills++] = 0; }
+    else if (vmodeMeta) { pills[nPills] = vmodeBuf; pillAccent[nPills++] = 0; }
+    if (hasVmc && nPills < 5) { pills[nPills] = "VMC"; pillAccent[nPills++] = 1; }
+    if (gsmOn  && nPills < 5) { pills[nPills] = "GSM"; pillAccent[nPills++] = 1; }
+    if (chtOn  && nPills < 5) { pills[nPills] = "CHT"; pillAccent[nPills++] = 1; }
+
+    for (int p = 0; p < nPills; p++) {
+        int pw = barWidth(pills[p]) + 12;
+        if (pillX - pw < 176) break;
         pillX -= pw;
-        panel(pillX, 82, pw, 22, 5, rowSurfaceColor());
-        fntRenderString(barFont, pillX + pw / 2, 85, ALIGN_HCENTER, 0, 0, media, textTint(mutedInkColor()));
+        panel(pillX, 82, pw, 22, 5, pillAccent[p] ? focusColor() : rowSurfaceColor());
+        fntRenderString(barFont, pillX + pw / 2, 85, ALIGN_HCENTER, 0, 0, pills[p],
+                        textTint(pillAccent[p] ? inkColor() : mutedInkColor()));
+        pillX -= 5;
     }
     solid(40, 110, 284, 1, hairlineColor());
 
+    char sizeAndPlayers[64];
+    if (players && *players)
+        snprintf(sizeAndPlayers, sizeof(sizeAndPlayers), "%s  ·  %sP", sizeBuf, players);
+    else
+        snprintf(sizeAndPlayers, sizeof(sizeAndPlayers), "%s", sizeBuf);
+
     const char *specLabels[4] = {
-        pt ? "Tamanho" : "Size",
+        players ? (pt ? "Tam. / Jog." : "Size / Pl.") : (pt ? "Tamanho" : "Size"),
         pt ? "Gênero" : "Genre",
         pt ? "Lançamento" : "Release",
         pt ? "Desenvolvedor" : "Developer"
     };
-    const char *specValues[4] = {sizeBuf, genre, release, developer};
+    const char *specValues[4] = {sizeAndPlayers, genre, release, developer};
     for (int i = 0; i < 4; i++) {
         int ry = 122 + i * 28;
         modernUILabel(barFont, 40, ry, 108, specLabels[i], textTint(mutedInkColor()));
@@ -1210,10 +1831,10 @@ void modernUIInfo(menu_list_t *selected, submenu_list_t *item, config_set_t *ite
     }
 
     /* Unified Full-Width Bottom Action Bar (y=440..480) */
-    int labels[2] = {_STR_RUN, _STR_BACK};
-    int icons[2] = {gSelectButton == KEY_CIRCLE ? CIRCLE_ICON : CROSS_ICON,
-                    gSelectButton == KEY_CIRCLE ? CROSS_ICON : CIRCLE_ICON};
-    int hx = guiAlignSubMenuHints(2, labels, icons, FNT_DEFAULT, 28, 1);
-    hx = guiDrawIconAndText(icons[0], labels[0], FNT_DEFAULT, hx, 448, textTint(inkColor()));
-    guiDrawIconAndText(icons[1], labels[1], FNT_DEFAULT, hx + 28, 448, textTint(inkColor()));
+    buttonHint(gSelectButton == KEY_CIRCLE ? CIRCLE_ICON : CROSS_ICON, _l(_STR_RUN), 44, 448, 132);
+    if (hasScr1 || hasScr2)
+        buttonHint(SQUARE_ICON, pt ? "Ampliar" : "Zoom", 184, 448, 136);
+    buttonHint(TRIANGLE_ICON, isFav ? (pt ? "Desfavoritar" : "Unfavorite") : (pt ? "Favorito" : "Favorite"),
+               (hasScr1 || hasScr2) ? 328 : 244, 448, 156);
+    buttonHint(gSelectButton == KEY_CIRCLE ? CROSS_ICON : CIRCLE_ICON, _l(_STR_BACK), 498, 448, 124);
 }

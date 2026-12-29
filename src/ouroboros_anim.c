@@ -152,14 +152,24 @@ static void drawOuroborosClean(int cx, int cy, int size, float serpentAngle, flo
     rmDrawRotatedPixmap(&texWingR, cx + dxR - hw / 2, cy + dyW - hh / 2, hw, hh, -wingFlap, tint);
 }
 
+static void getOuroborosAccentRgb(int *r, int *g, int *b)
+{
+    u64 acc = modernUIAccentColor(0);
+    *r = (int)(acc & 255);
+    *g = (int)((acc >> 8) & 255);
+    *b = (int)((acc >> 16) & 255);
+}
+
 void ouroborosDrawBadge(int x, int y, int size, int alpha)
 {
     if (!ensureLayers()) return;
     if (size <= 0) size = 24;
+    int ar, ag, ab;
+    getOuroborosAccentRgb(&ar, &ag, &ab);
     float sec = (float)elapsedMs() * 0.001f;
     float ang = fmodf(sec * 0.55f, TWO_PI_F);
     float flap = 0.055f * sinf(sec * 2.2f);
-    drawOuroborosClean(x, y, size, ang, flap, modTint(226, 34, 46, alpha));
+    drawOuroborosClean(x, y, size, ang, flap, modTint(ar, ag, ab, alpha));
 }
 
 void ouroborosDrawAnimation(int x, int y, int size, int aligned, int alpha)
@@ -167,6 +177,8 @@ void ouroborosDrawAnimation(int x, int y, int size, int aligned, int alpha)
     if (!ensureLayers()) return;
     if (size <= 0) size = 48;
 
+    int ar, ag, ab;
+    getOuroborosAccentRgb(&ar, &ag, &ab);
     float sec = (float)elapsedMs() * 0.001f;
     float ang = fmodf(sec * 1.15f, TWO_PI_F);
     float flap = 0.07f * sinf(sec * 2.8f);
@@ -181,13 +193,15 @@ void ouroborosDrawAnimation(int x, int y, int size, int aligned, int alpha)
     else if (aligned & ALIGN_BOTTOM) cy = y - sh / 2;
     else cy = y + sh / 2;
 
-    drawOuroborosClean(cx, cy, size, ang, flap, modTint(232, 32, 44, alpha));
+    drawOuroborosClean(cx, cy, size, ang, flap, modTint(ar, ag, ab, alpha));
 }
 
 void ouroborosDrawEclipse(int alpha)
 {
     if (!ensureLayers()) return;
 
+    int ar, ag, ab;
+    getOuroborosAccentRgb(&ar, &ag, &ab);
     float ms = (float)elapsedMs();
     float sec = ms * 0.001f;
 
@@ -202,7 +216,7 @@ void ouroborosDrawEclipse(int alpha)
     float wingFlap = 0.065f * sinf(sec * 2.4f);
 
     int ea = (int)(alpha * fadeIn);
-    drawOuroborosClean(320, 200, 216, serpentAngle, wingFlap, modTint(232, 30, 42, ea));
+    drawOuroborosClean(320, 200, 216, serpentAngle, wingFlap, modTint(ar, ag, ab, ea));
 
     if (textIn > 0.01f) {
         int ta = (int)(alpha * textIn);
@@ -226,12 +240,18 @@ void ouroborosDrawEclipse(int alpha)
         float prog = easeOutCubic(clampf((ms - 220.0f) / 2800.0f, 0.0f, 1.0f));
         int fillW = (int)(prog * (float)(trackW - 2));
         if (fillW > 0) {
-            rmDrawRect(trackX + 1, trackY + 1, fillW, 2, GS_SETREG_RGBA(232, 30, 42, ta));
+            int hiR = ar + 88 > 255 ? 255 : ar + 88;
+            int hiG = ag + 88 > 255 ? 255 : ag + 88;
+            int hiB = ab + 88 > 255 ? 255 : ab + 88;
+            int tipR = ar + 138 > 255 ? 255 : ar + 138;
+            int tipG = ag + 138 > 255 ? 255 : ag + 138;
+            int tipB = ab + 138 > 255 ? 255 : ab + 138;
+            rmDrawRect(trackX + 1, trackY + 1, fillW, 2, GS_SETREG_RGBA(ar, ag, ab, ta));
             int tipW = fillW < 18 ? fillW : 18;
             rmDrawRect(trackX + 1 + fillW - tipW, trackY + 1, tipW, 2,
-                       GS_SETREG_RGBA(255, 118, 128, (int)(ta * 0.85f)));
+                       GS_SETREG_RGBA(hiR, hiG, hiB, (int)(ta * 0.85f)));
             rmDrawRect(trackX + 1 + fillW - 3, trackY, 4, 4,
-                       GS_SETREG_RGBA(255, 175, 182, (int)(ta * 0.72f)));
+                       GS_SETREG_RGBA(tipR, tipG, tipB, (int)(ta * 0.72f)));
         }
     }
 }

@@ -267,6 +267,11 @@ static int appUpdateItemList(item_list_t *itemList)
             }
         } else {
             LOG("APPSUPPORT unable to allocate memory.\n");
+            while (appsLinkedList != NULL) {
+                appNext = appsLinkedList->next;
+                free(appsLinkedList);
+                appsLinkedList = appNext;
+            }
             appItemCount = 0;
         }
     }
@@ -279,6 +284,7 @@ static int appUpdateItemList(item_list_t *itemList)
 static void appFreeList(void)
 {
     if (appsList != NULL) {
+        free(appsList);
         appsList = NULL;
         appItemCount = 0;
     }
@@ -419,7 +425,7 @@ static void appLaunchItem(item_list_t *itemList, int id, config_set_t *configSet
 static config_set_t *appGetConfig(item_list_t *itemList, int id)
 {
     config_set_t *config;
-    char tmp[8];
+    char tmp[16];
 
     if (appsList[id].legacy) {
         struct config_value_t *cur = appGetConfigValue(id);
@@ -432,7 +438,7 @@ static config_set_t *appGetConfig(item_list_t *itemList, int id)
         configSetStr(config, CONFIG_ITEM_MEDIA, "APP");
         configSetStr(config, CONFIG_ITEM_FORMAT, "ELF");
 
-        snprintf(tmp, sizeof(tmp), "%.2f", appGetELFSize(cur->val));
+        snprintf(tmp, sizeof(tmp), "%.2f MiB", appGetELFSize(cur->val));
         configSetStr(config, CONFIG_ITEM_SIZE, tmp);
     } else {
         char path[256];
@@ -449,7 +455,7 @@ static config_set_t *appGetConfig(item_list_t *itemList, int id)
         configSetStr(config, CONFIG_ITEM_MEDIA, "APP");
         configSetStr(config, CONFIG_ITEM_FORMAT, "ELF");
 
-        snprintf(tmp, sizeof(tmp), "%.2f", appGetELFSize(path));
+        snprintf(tmp, sizeof(tmp), "%.2f MiB", appGetELFSize(path));
         configSetStr(config, CONFIG_ITEM_SIZE, tmp);
     }
     return config;

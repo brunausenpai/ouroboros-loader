@@ -52,6 +52,7 @@ enum GAME_MENU_IDs {
     GAME_PADMACRO_SETTINGS,
 #endif
     GAME_OSD_LANGUAGE_SETTINGS,
+    GAME_TOGGLE_FAVORITE,
     GAME_SAVE_CHANGES,
     GAME_TEST_CHANGES,
     GAME_REMOVE_CHANGES,
@@ -317,15 +318,18 @@ void menuInitGameMenu(void)
     if (gameMenu)
         submenuDestroy(&gameMenu);
 
+    int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
     // initialize the menu
     submenuAppendItem(&gameMenu, -1, NULL, GAME_COMPAT_SETTINGS, _STR_COMPAT_SETTINGS);
     submenuAppendItem(&gameMenu, -1, NULL, GAME_CHEAT_SETTINGS, _STR_CHEAT_SETTINGS);
     submenuAppendItem(&gameMenu, -1, NULL, GAME_GSM_SETTINGS, _STR_GSCONFIG);
     submenuAppendItem(&gameMenu, -1, NULL, GAME_VMC_SETTINGS, _STR_VMC_SCREEN);
 #ifdef PADEMU
-    submenuAppendItem(&gameMenu, -1, "Jogadores", GAME_USB_PLAYERS_SETTINGS, -1);
-
+    submenuAppendItem(&gameMenu, -1, pt ? "Jogadores (P1 / P2)" : "Players (P1 / P2)", GAME_USB_PLAYERS_SETTINGS, -1);
+    submenuAppendItem(&gameMenu, -1, NULL, GAME_PADEMU_SETTINGS, _STR_PADEMU_SETTINGS);
+    submenuAppendItem(&gameMenu, -1, NULL, GAME_PADMACRO_SETTINGS, _STR_PADMACRO_SETTINGS);
 #endif
+    submenuAppendItem(&gameMenu, -1, pt ? "Favoritar / Desfavoritar" : "Add / Remove Favorite", GAME_TOGGLE_FAVORITE, -1);
     submenuAppendItem(&gameMenu, -1, NULL, GAME_OSD_LANGUAGE_SETTINGS, _STR_OSD_SETTINGS);
     submenuAppendItem(&gameMenu, -1, NULL, GAME_SAVE_CHANGES, _STR_SAVE_CHANGES);
     submenuAppendItem(&gameMenu, -1, NULL, GAME_TEST_CHANGES, _STR_TEST);
@@ -343,9 +347,12 @@ void menuInitAppMenu(void)
     if (appMenu)
         submenuDestroy(&appMenu);
 
-    // initialize the menu
-    submenuAppendItem(&appMenu, -1, NULL, 0, _STR_RENAME);
-    submenuAppendItem(&appMenu, -1, NULL, 1, _STR_DELETE);
+    int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+    submenuAppendItem(&appMenu, -1, pt ? "Favoritar / Desfavoritar" : "Add / Remove Favorite", 2, -1);
+    if (gEnableWrite) {
+        submenuAppendItem(&appMenu, -1, NULL, 0, _STR_RENAME);
+        submenuAppendItem(&appMenu, -1, NULL, 1, _STR_DELETE);
+    }
 
     appMenuCurrent = appMenu;
 }
@@ -635,11 +642,9 @@ static void swap(submenu_list_t *a, submenu_list_t *b)
         nb->prev = a;
 }
 
-// Sorts the given submenu by comparing the on-screen titles
-void submenuSort(submenu_list_t **submenu)
+// Sorts the given submenu by comparing favorites first (when support is provided), then on-screen titles
+void submenuSortEx(submenu_list_t **submenu, item_list_t *support)
 {
-    // a simple bubblesort
-    // *submenu = mergeSort(*submenu);
     submenu_list_t *head;
     int sorted = 0;
 
@@ -656,10 +661,20 @@ void submenuSort(submenu_list_t **submenu)
         while (tip->next) {
             submenu_list_t *nxt = tip->next;
 
-            char *txt1 = submenuItemGetText(&tip->item);
-            char *txt2 = submenuItemGetText(&nxt->item);
+            int fav1 = 0, fav2 = 0;
+            if (support && support->itemGetStartup) {
+                fav1 = modernUIIsFavorite(support->itemGetStartup(support, tip->item.id));
+                fav2 = modernUIIsFavorite(support->itemGetStartup(support, nxt->item.id));
+            }
 
-            int cmp = strcasecmp(txt1, txt2);
+            int cmp;
+            if (fav1 != fav2) {
+                cmp = fav2 - fav1; /* Favorites (1) float above non-favorites (0) */
+            } else {
+                char *txt1 = submenuItemGetText(&tip->item);
+                char *txt2 = submenuItemGetText(&nxt->item);
+                cmp = strcasecmp(txt1 ? txt1 : "", txt2 ? txt2 : "");
+            }
 
             if (cmp > 0) {
                 swap(tip, nxt);
@@ -677,6 +692,115 @@ void submenuSort(submenu_list_t **submenu)
     *submenu = head;
 }
 
+void submenuSort(submenu_list_t **submenu)
+{
+    submenuSortEx(submenu, NULL);
+}
+
+static void menuNotifyDisabledTabs(void)
+{
+    int visibleCount = 0;
+    for (menu_list_t *m = menu; m; m = m->next) {
+        if (m->item && m->item->visible)
+            visibleCount++;
+    }
+    if (visibleCount <= 1 && (!gHDDStartMode || !gETHStartMode || !gAPPStartMode)) {
+        int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+        modernUISetToastMsg(pt
+            ? "Ative SMB, HDD, APPS ou PS1 em Menu > Sistema"
+            : "Enable SMB, HDD, APPS or PS1 in Menu > System", 1);
+    }
+}
+
+static int menuItemMatchesFav(submenu_list_t *node)
+{
+    if (!modernUIGetFavFilter()) return 1;
+    if (!node || !selected_item || !selected_item->item) return 0;
+    item_list_t *sup = selected_item->item->userdata;
+    if (!sup || !sup->itemGetStartup) return 0;
+    const char *sid = sup->itemGetStartup(sup, node->item.id);
+    return (sid && modernUIIsFavorite(sid));
+}
+
+static void menuEnsureValidFavSelection(void)
+{
+    if (!modernUIGetFavFilter() || !selected_item || !selected_item->item) return;
+    if (selected_item->item->current && menuItemMatchesFav(selected_item->item->current)) return;
+    for (submenu_list_t *p = selected_item->item->submenu; p; p = p->next) {
+        if (menuItemMatchesFav(p)) {
+            selected_item->item->current = p;
+            selected_item->item->pagestart = p;
+            return;
+        }
+    }
+    /* No favorites on this device -> automatically exit Favorites-Only filter */
+    modernUISetFavFilter(0);
+}
+
+static void menuToggleFavFilter(void)
+{
+    int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+    if (modernUIGetFavFilter()) {
+        modernUISetFavFilter(0);
+        sfxPlay(SFX_CANCEL);
+        modernUISetToastMsg(pt ? "Exibindo todos os jogos" : "Showing all games", 1);
+        return;
+    }
+    if (!selected_item || !selected_item->item || !selected_item->item->submenu) return;
+    item_list_t *sup = selected_item->item->userdata;
+    if (!sup || !sup->itemGetStartup) return;
+    int favCount = 0;
+    submenu_list_t *firstFav = NULL;
+    for (submenu_list_t *p = selected_item->item->submenu; p; p = p->next) {
+        const char *sid = sup->itemGetStartup(sup, p->item.id);
+        if (sid && modernUIIsFavorite(sid)) {
+            if (!firstFav) firstFav = p;
+            favCount++;
+        }
+    }
+    if (favCount == 0) {
+        sfxPlay(SFX_CANCEL);
+        modernUISetToastMsg(pt ? "Nenhum favorito neste dispositivo (use L3)" : "No favorites on this device (press L3)", 0);
+        return;
+    }
+    modernUISetFavFilter(1);
+    if (!menuItemMatchesFav(selected_item->item->current) && firstFav) {
+        selected_item->item->current = firstFav;
+        selected_item->item->pagestart = firstFav;
+    }
+    sfxPlay(SFX_CONFIRM);
+    char msg[64];
+    snprintf(msg, sizeof(msg), pt ? "Somente Favoritos (%d)" : "Favorites Only (%d)", favCount);
+    modernUISetToastMsg(msg, 1);
+}
+
+static void menuToggleCurrentFavorite(void)
+{
+    if (!selected_item || !selected_item->item || !selected_item->item->current)
+        return;
+    item_list_t *support = selected_item->item->userdata;
+    if (!support || !support->itemGetStartup)
+        return;
+    submenu_list_t *cur = selected_item->item->current;
+    const char *startup = support->itemGetStartup(support, cur->item.id);
+    if (!startup || !*startup)
+        return;
+
+    int nowFav = modernUIToggleFavorite(startup);
+    if (gAutosort && selected_item->item->submenu) {
+        submenuSortEx(&selected_item->item->submenu, support);
+        selected_item->item->current = cur;
+        selected_item->item->pagestart = cur;
+    }
+    if (!nowFav && modernUIGetFavFilter())
+        menuEnsureValidFavSelection();
+    sfxPlay(SFX_CONFIRM);
+    int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+    modernUISetToastMsg(nowFav
+        ? (pt ? "Adicionado aos Favoritos" : "Added to Favorites")
+        : (pt ? "Removido dos Favoritos" : "Removed from Favorites"), 1);
+}
+
 static void menuNextH()
 {
     if (!selected_item)
@@ -689,7 +813,11 @@ static void menuNextH()
     if (next != NULL) {
         selected_item = next;
         itemConfigId = -1;
+        modernUIClearSearchBadge();
+        menuEnsureValidFavSelection();
         sfxPlay(SFX_CURSOR);
+    } else {
+        menuNotifyDisabledTabs();
     }
 }
 
@@ -704,7 +832,11 @@ static void menuPrevH()
     if (prev != NULL) {
         selected_item = prev;
         itemConfigId = -1;
+        modernUIClearSearchBadge();
+        menuEnsureValidFavSelection();
         sfxPlay(SFX_CURSOR);
+    } else {
+        menuNotifyDisabledTabs();
     }
 }
 
@@ -745,6 +877,22 @@ static void menuNextV()
 {
     submenu_list_t *cur = selected_item->item->current;
 
+    if (modernUIGetFavFilter()) {
+        submenu_list_t *p = cur ? cur->next : selected_item->item->submenu;
+        while (p && !menuItemMatchesFav(p)) p = p->next;
+        if (!p) {
+            for (p = selected_item->item->submenu; p && p != cur; p = p->next) {
+                if (menuItemMatchesFav(p)) break;
+            }
+        }
+        if (p && p != cur && menuItemMatchesFav(p)) {
+            selected_item->item->current = p;
+            selected_item->item->pagestart = p;
+            sfxPlay(SFX_CURSOR);
+        }
+        return;
+    }
+
     if (cur && cur->next) {
         selected_item->item->current = cur->next;
         sfxPlay(SFX_CURSOR);
@@ -767,6 +915,24 @@ static void menuNextV()
 static void menuPrevV()
 {
     submenu_list_t *cur = selected_item->item->current;
+
+    if (modernUIGetFavFilter()) {
+        submenu_list_t *p = cur ? cur->prev : NULL;
+        while (p && !menuItemMatchesFav(p)) p = p->prev;
+        if (!p) {
+            submenu_list_t *tail = selected_item->item->submenu;
+            while (tail && tail->next) tail = tail->next;
+            for (p = tail; p && p != cur; p = p->prev) {
+                if (menuItemMatchesFav(p)) break;
+            }
+        }
+        if (p && p != cur && menuItemMatchesFav(p)) {
+            selected_item->item->current = p;
+            selected_item->item->pagestart = p;
+            sfxPlay(SFX_CURSOR);
+        }
+        return;
+    }
 
     if (cur && cur->prev) {
         selected_item->item->current = cur->prev;
@@ -817,6 +983,180 @@ static void menuPrevPage()
     } else { // wrap to end
         menuLastPage();
     }
+}
+
+static char itemInitialChar(submenu_list_t *node)
+{
+    if (!node) return '#';
+    const char *s = submenuItemGetText(&node->item);
+    if (!s || !*s) return '#';
+    unsigned char c = (unsigned char)s[0];
+    if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+    if (c >= 'A' && c <= 'Z') return (char)c;
+    return '#';
+}
+
+static void menuJumpLetter(int dir)
+{
+    submenu_list_t *cur = selected_item->item->current;
+    if (!cur) return;
+    char curCh = itemInitialChar(cur);
+    submenu_list_t *p = dir > 0 ? cur->next : cur->prev;
+    while (p && (!menuItemMatchesFav(p) || itemInitialChar(p) == curCh))
+        p = dir > 0 ? p->next : p->prev;
+    if (!p) {
+        /* Wrap around */
+        p = selected_item->item->submenu;
+        if (dir > 0) {
+            while (p && !menuItemMatchesFav(p)) p = p->next;
+        } else if (p) {
+            while (p->next) p = p->next;
+            while (p && !menuItemMatchesFav(p)) p = p->prev;
+            if (p) {
+                char lastCh = itemInitialChar(p);
+                submenu_list_t *firstMatch = p;
+                for (submenu_list_t *q = p->prev; q; q = q->prev) {
+                    if (!menuItemMatchesFav(q)) continue;
+                    if (itemInitialChar(q) != lastCh) break;
+                    firstMatch = q;
+                }
+                p = firstMatch;
+            }
+        }
+    } else if (dir < 0) {
+        /* Jump to first matching item of that previous letter */
+        char targetCh = itemInitialChar(p);
+        submenu_list_t *firstMatch = p;
+        for (submenu_list_t *q = p->prev; q; q = q->prev) {
+            if (!menuItemMatchesFav(q)) continue;
+            if (itemInitialChar(q) != targetCh) break;
+            firstMatch = q;
+        }
+        p = firstMatch;
+    }
+    if (p && p != cur && menuItemMatchesFav(p)) {
+        selected_item->item->current = p;
+        selected_item->item->pagestart = p;
+        modernUISetLetterBadge(itemInitialChar(p));
+        sfxPlay(SFX_CURSOR);
+    } else if (!modernUIGetFavFilter()) {
+        if (dir > 0) menuNextPage();
+        else menuPrevPage();
+    }
+}
+
+static int strContainsCI(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *h = hay; *h; h++) {
+        size_t i = 0;
+        while (i < nlen && h[i]) {
+            unsigned char a = (unsigned char)h[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static char gActiveSearchQuery[32] = "";
+
+static void menuSearchJumpNext(int showToast)
+{
+    if (!selected_item || !selected_item->item || !selected_item->item->submenu || !gActiveSearchQuery[0])
+        return;
+    int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+    submenu_list_t *start = selected_item->item->current ? selected_item->item->current->next : selected_item->item->submenu;
+    submenu_list_t *found = NULL;
+    int matches = 0, matchIdx = 0;
+
+    for (submenu_list_t *p = selected_item->item->submenu; p; p = p->next) {
+        if (strContainsCI(submenuItemGetText(&p->item), gActiveSearchQuery))
+            matches++;
+    }
+    for (submenu_list_t *p = start; p; p = p->next) {
+        if (strContainsCI(submenuItemGetText(&p->item), gActiveSearchQuery)) {
+            found = p;
+            break;
+        }
+    }
+    if (!found) {
+        for (submenu_list_t *p = selected_item->item->submenu; p && p != start; p = p->next) {
+            if (strContainsCI(submenuItemGetText(&p->item), gActiveSearchQuery)) {
+                found = p;
+                break;
+            }
+        }
+    }
+
+    if (found) {
+        int curMatch = 0;
+        for (submenu_list_t *p = selected_item->item->submenu; p; p = p->next) {
+            if (strContainsCI(submenuItemGetText(&p->item), gActiveSearchQuery)) {
+                curMatch++;
+                if (p == found) {
+                    matchIdx = curMatch;
+                    break;
+                }
+            }
+        }
+        selected_item->item->current = found;
+        selected_item->item->pagestart = found;
+        modernUISetSearchBadge(gActiveSearchQuery, matchIdx, matches);
+        sfxPlay(showToast ? SFX_CONFIRM : SFX_CURSOR);
+        if (showToast) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), pt ? "%d encontrado(s) para \"%s\"" : "%d match(es) for \"%s\"", matches, gActiveSearchQuery);
+            modernUISetToastMsg(msg, 1);
+        }
+    } else {
+        gActiveSearchQuery[0] = '\0';
+        modernUIClearSearchBadge();
+        sfxPlay(SFX_CANCEL);
+        modernUISetToastMsg(pt ? "Nenhum jogo encontrado" : "No matching game found", 0);
+    }
+}
+
+static void menuSearchGame(void)
+{
+    static char lastQuery[32] = "";
+    if (!selected_item || !selected_item->item || !selected_item->item->submenu)
+        return;
+
+    /* If an active search badge with multiple matches is shown, R3 cycles to next match immediately! */
+    if (modernUIHasSearchBadge() && gActiveSearchQuery[0]) {
+        int matches = 0;
+        for (submenu_list_t *p = selected_item->item->submenu; p; p = p->next) {
+            if (strContainsCI(submenuItemGetText(&p->item), gActiveSearchQuery))
+                matches++;
+        }
+        if (matches > 1) {
+            menuSearchJumpNext(0);
+            return;
+        }
+    }
+
+    int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+    char query[32];
+    strncpy(query, lastQuery, sizeof(query) - 1);
+    query[sizeof(query) - 1] = '\0';
+    if (!diaShowKeyb(query, sizeof(query), 0, pt ? "Buscar jogo" : "Search game"))
+        return;
+    if (!query[0]) {
+        gActiveSearchQuery[0] = '\0';
+        modernUIClearSearchBadge();
+        return;
+    }
+    strncpy(lastQuery, query, sizeof(lastQuery) - 1);
+    lastQuery[sizeof(lastQuery) - 1] = '\0';
+    strncpy(gActiveSearchQuery, query, sizeof(gActiveSearchQuery) - 1);
+    gActiveSearchQuery[sizeof(gActiveSearchQuery) - 1] = '\0';
+    menuSearchJumpNext(1);
 }
 
 void menuSetSelectedItem(menu_item_t *item)
@@ -969,12 +1309,15 @@ void menuHandleInputMenu()
                 guiShowNetConfig();
         } else if (id == MENU_NET_RECONNECT) {
             if (menuCheckParentalLock() == 0) {
-                if (gETHStartMode != START_MODE_AUTO)
+                int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
+                if (gETHStartMode != START_MODE_AUTO) {
                     gETHStartMode = START_MODE_AUTO;
-                if (ethGetObject(1) != NULL && gNetworkStartup < ERROR_ETH_SMB_CONN)
-                    gNetworkStartup = ERROR_ETH_SMB_LOGON;
+                    diaAutoSavePending = 1;
+                }
+                ethForceReconnect();
                 modernUIReset();
                 applyConfig(-1, -1, 0);
+                modernUISetToastMsg(pt ? "Reconectando ao SMB..." : "Reconnecting SMB...", 1);
                 guiSwitchScreen(GUI_SCREEN_MAIN);
                 refreshMenuPosition();
             }
@@ -1022,7 +1365,9 @@ void menuRenderMain(void)
         return;
     }
     item_list_t *list = selected_item->item->userdata;
-    _menuRequestConfig();
+    /* Do NOT call _menuRequestConfig() here: modernUIRender() never uses itemConfig,
+     * and loading .cfg on every game switch blocks menuSemaId + delays USB/SMB artwork!
+     * menuRenderInfo() and gameMenuLoadConfig() load itemConfig on demand. */
     WaitSema(menuSemaId);
     gTheme->itemsList = list->mode == APP_MODE ? gTheme->appsItemsList : gTheme->gamesItemsList;
     modernUIRender(menu, selected_item);
@@ -1044,11 +1389,12 @@ void menuHandleInputMain()
         else if(getKeyOn(KEY_SELECT)){
             modernUIReset();
             if (list && list->mode == ETH_MODE && gNetworkStartup != 0) {
+                int pt = strstr(_l(_STR_BACK), "Voltar") != NULL;
                 if (gETHStartMode != START_MODE_AUTO)
                     gETHStartMode = START_MODE_AUTO;
-                if (ethGetObject(1) != NULL && gNetworkStartup < ERROR_ETH_SMB_CONN)
-                    gNetworkStartup = ERROR_ETH_SMB_LOGON;
+                ethForceReconnect();
                 applyConfig(-1, -1, 0);
+                modernUISetToastMsg(pt ? "Reconectando ao SMB..." : "Reconnecting SMB...", 1);
             } else {
                 selected_item->item->refresh(selected_item->item);
             }
@@ -1069,41 +1415,71 @@ void menuHandleInputMain()
         menuNextV();
     } else if (getKeyOn(KEY_CROSS)) {
         item_list_t *list = selected_item->item->userdata;
-        if (gSelectButton == KEY_CROSS && list && list->mode != APP_MODE) {
-            keepcaseBox3DOpen(selected_item);
-            guiSwitchScreen(GUI_SCREEN_BOX3D);
-        } else {
-            selected_item->item->execCross(selected_item->item);
+        if (gSelectButton == KEY_CROSS) {
+            int isShareEntry = (list && list->mode == ETH_MODE && list->itemGetStartup &&
+                                selected_item->item->current &&
+                                strcmp(list->itemGetStartup(list, selected_item->item->current->item.id), "SHARE") == 0);
+            if (list && list->mode != APP_MODE && !isShareEntry) {
+                keepcaseBox3DOpen(selected_item);
+                guiSwitchScreen(GUI_SCREEN_BOX3D);
+            } else {
+                selected_item->item->execCross(selected_item->item);
+            }
+        } else if (modernUIHasSearchBadge()) {
+            gActiveSearchQuery[0] = '\0';
+            modernUIClearSearchBadge();
+            sfxPlay(SFX_CANCEL);
         }
     } else if (getKeyOn(KEY_TRIANGLE)) {
         selected_item->item->execTriangle(selected_item->item);
     } else if (getKeyOn(KEY_CIRCLE)) {
         item_list_t *list = selected_item->item->userdata;
-        if (gSelectButton == KEY_CIRCLE && list && list->mode != APP_MODE) {
-            keepcaseBox3DOpen(selected_item);
-            guiSwitchScreen(GUI_SCREEN_BOX3D);
-        } else {
-            selected_item->item->execCircle(selected_item->item);
+        if (gSelectButton == KEY_CIRCLE) {
+            int isShareEntry = (list && list->mode == ETH_MODE && list->itemGetStartup &&
+                                selected_item->item->current &&
+                                strcmp(list->itemGetStartup(list, selected_item->item->current->item.id), "SHARE") == 0);
+            if (list && list->mode != APP_MODE && !isShareEntry) {
+                keepcaseBox3DOpen(selected_item);
+                guiSwitchScreen(GUI_SCREEN_BOX3D);
+            } else {
+                selected_item->item->execCircle(selected_item->item);
+            }
+        } else if (modernUIHasSearchBadge()) {
+            gActiveSearchQuery[0] = '\0';
+            modernUIClearSearchBadge();
+            sfxPlay(SFX_CANCEL);
         }
     } else if (getKeyOn(KEY_SQUARE)) {
+        modernUIInfoCloseFullscreen();
         selected_item->item->execSquare(selected_item->item);
     } else if (getKeyOn(KEY_START)) {
         // reinit main menu - show/hide items valid in the active context
         menuInitMainMenu();
         guiSwitchScreen(GUI_SCREEN_MENU);
     } else if (getKeyOn(KEY_L3)) {
-        ioPutRequest(IO_CUSTOM_SIMPLEACTION, &cacheSaveDiagnostics);
+        if (getKeyPressed(KEY_SELECT))
+            ioPutRequest(IO_CUSTOM_SIMPLEACTION, &cacheSaveDiagnostics);
+        else
+            menuToggleCurrentFavorite();
+    } else if (getKeyOn(KEY_R3)) {
+        menuSearchGame();
+        readPads();
     } else if (getKeyOn(KEY_SELECT)) {
         modernUIReset();
+        modernUIClearSearchBadge();
+        gActiveSearchQuery[0] = '\0';
         selected_item->item->refresh(selected_item->item);
     } else if (getKey(KEY_L1)) {
-        menuPrevPage();
+        menuJumpLetter(-1);
     } else if (getKey(KEY_R1)) {
-        menuNextPage();
-    } else if (getKeyOn(KEY_L2)) { // home
-        menuFirstPage();
-    } else if (getKeyOn(KEY_R2)) { // end
-        menuLastPage();
+        menuJumpLetter(1);
+    } else if (getKeyOn(KEY_L2)) { /* Toggle Favorites-Only filter */
+        menuToggleFavFilter();
+    } else if (getKeyOn(KEY_R2)) { /* Jump to first/last game */
+        if (selected_item->item->current && !selected_item->item->current->next)
+            menuFirstPage();
+        else
+            menuLastPage();
     }
 
     // Last Played Auto Start
@@ -1128,19 +1504,40 @@ void menuRenderInfo(void)
 
 void menuHandleInputInfo()
 {
-    if (getKeyOn(KEY_CROSS)) {
-        if (gSelectButton == KEY_CIRCLE)
+    int btnBack = (gSelectButton == KEY_CIRCLE) ? KEY_CROSS : KEY_CIRCLE;
+    if (modernUIInfoGetFullscreen()) {
+        if (getKeyOn(KEY_LEFT) || getKeyOn(KEY_L1)) {
+            modernUIInfoStepFullscreen(selected_item, -1);
+            sfxPlay(SFX_CURSOR);
+        } else if (getKeyOn(KEY_RIGHT) || getKeyOn(KEY_R1)) {
+            modernUIInfoStepFullscreen(selected_item, 1);
+            sfxPlay(SFX_CURSOR);
+        } else if (getKeyOn(KEY_SQUARE) || getKeyOn(btnBack)) {
+            modernUIInfoCloseFullscreen();
+            sfxPlay(SFX_CANCEL);
+        }
+        return;
+    }
+
+    if (getKeyOn(KEY_SQUARE)) {
+        modernUIInfoToggleFullscreen(selected_item);
+    } else if (getKeyOn(KEY_TRIANGLE)) {
+        menuToggleCurrentFavorite();
+    } else if (getKeyOn(KEY_CROSS)) {
+        if (gSelectButton == KEY_CIRCLE) {
+            modernUIInfoCloseFullscreen();
             guiSwitchScreen(GUI_SCREEN_MAIN);
-        else
+        } else
             selected_item->item->execCross(selected_item->item);
     } else if (getKey(KEY_UP)) {
         menuPrevV();
     } else if (getKey(KEY_DOWN)) {
         menuNextV();
     } else if (getKeyOn(KEY_CIRCLE)) {
-        if (gSelectButton == KEY_CROSS)
+        if (gSelectButton == KEY_CROSS) {
+            modernUIInfoCloseFullscreen();
             guiSwitchScreen(GUI_SCREEN_MAIN);
-        else
+        } else
             selected_item->item->execCircle(selected_item->item);
     } else if (getKey(KEY_L1)) {
         menuPrevPage();
@@ -1249,6 +1646,8 @@ void menuHandleInputGameMenu()
         } else if (menuID == GAME_PADMACRO_SETTINGS) {
             guiGameShowPadMacroConfig(0);
 #endif
+        } else if (menuID == GAME_TOGGLE_FAVORITE) {
+            menuToggleCurrentFavorite();
         } else if (menuID == GAME_OSD_LANGUAGE_SETTINGS) {
             guiGameShowOSDLanguageConfig(0);
         } else if (menuID == GAME_SAVE_CHANGES) {
@@ -1328,6 +1727,9 @@ void menuHandleInputAppMenu()
             menuRenameGame(&appMenu);
         } else if (menuID == 1) {
             menuDeleteGame(&appMenu);
+        } else if (menuID == 2) {
+            menuToggleCurrentFavorite();
+            guiSwitchScreen(GUI_SCREEN_MAIN);
         }
         // so the exit press wont propagate twice
         readPads();

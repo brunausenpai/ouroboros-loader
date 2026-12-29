@@ -26,6 +26,8 @@ static time_t ethModifiedCDPrev;
 static time_t ethModifiedDVDPrev;
 static int ethGameCount = 0;
 static unsigned char ethModulesLoaded = 0;
+static unsigned char smbModulesLoaded = 0;
+static unsigned char ethReconnectPending = 0;
 static base_game_info_t *ethGames = NULL;
 
 static struct ip4_addr lastIP;
@@ -62,9 +64,29 @@ static void ethSMBConnect(void)
     smbOpenShare_in_t openshare;
     int result;
 
-    if (gETHPrefix[0] != '\0')
-        sprintf(ethPrefix, "%s%s\\", ethBase, gETHPrefix);
-    else
+    memset(&logon, 0, sizeof(logon));
+    memset(&echo, 0, sizeof(echo));
+    memset(&openshare, 0, sizeof(openshare));
+
+    if (!ethBase)
+        ethBase = "smb0:";
+
+    if (gETHPrefix[0] != '\0') {
+        char cleanPfx[32];
+        const char *p = gETHPrefix;
+        while (*p == '/' || *p == '\\') p++;
+        size_t n = 0;
+        while (*p && n + 1 < sizeof(cleanPfx)) {
+            cleanPfx[n++] = (*p == '/') ? '\\' : *p;
+            p++;
+        }
+        while (n > 0 && cleanPfx[n - 1] == '\\') n--;
+        cleanPfx[n] = '\0';
+        if (cleanPfx[0] != '\0')
+            snprintf(ethPrefix, sizeof(ethPrefix), "%s%s\\", ethBase, cleanPfx);
+        else
+            strcpy(ethPrefix, ethBase);
+    } else
         strcpy(ethPrefix, ethBase);
 
     // open tcp connection with the server / logon to SMB server
@@ -84,10 +106,12 @@ static void ethSMBConnect(void)
     if (strlen(gPCPassword) > 0) {
         smbGetPasswordHashes_in_t passwd;
         smbGetPasswordHashes_out_t passwdhashes;
+        memset(&passwd, 0, sizeof(passwd));
+        memset(&passwdhashes, 0, sizeof(passwdhashes));
 
         // we'll try to generate hashed password first
-        strncpy(logon.User, gPCUserName, sizeof(logon.User));
-        strncpy(passwd.password, gPCPassword, sizeof(passwd.password));
+        strncpy(logon.User, gPCUserName, sizeof(logon.User) - 1);
+        strncpy(passwd.password, gPCPassword, sizeof(passwd.password) - 1);
 
         if (fileXioDevctl(ethBase, SMB_DEVCTL_GETPASSWORDHASHES, (void *)&passwd, sizeof(passwd), (void *)&passwdhashes, sizeof(passwdhashes)) == 0) {
             // hash generated okay, can use
@@ -97,13 +121,13 @@ static void ethSMBConnect(void)
             openshare.PasswordType = HASHED_PASSWORD;
         } else {
             // failed hashing, failback to plaintext
-            strncpy(logon.Password, gPCPassword, sizeof(logon.Password));
+            strncpy(logon.Password, gPCPassword, sizeof(logon.Password) - 1);
             logon.PasswordType = PLAINTEXT_PASSWORD;
-            strncpy(openshare.Password, gPCPassword, sizeof(openshare.Password));
+            strncpy(openshare.Password, gPCPassword, sizeof(openshare.Password) - 1);
             openshare.PasswordType = PLAINTEXT_PASSWORD;
         }
     } else {
-        strncpy(logon.User, gPCUserName, sizeof(logon.User));
+        strncpy(logon.User, gPCUserName, sizeof(logon.User) - 1);
         logon.PasswordType = NO_PASSWORD;
         openshare.PasswordType = NO_PASSWORD;
     }
@@ -126,7 +150,7 @@ static void ethSMBConnect(void)
 
             if (gPCShareName[0]) {
                 // connect to the share
-                strcpy(openshare.ShareName, gPCShareName);
+                strncpy(openshare.ShareName, gPCShareName, sizeof(openshare.ShareName) - 1);
 
                 if (fileXioDevctl(ethBase, SMB_DEVCTL_OPENSHARE, (void *)&openshare, sizeof(openshare), NULL, 0) >= 0) {
                     // everything is ok
@@ -143,17 +167,20 @@ static void ethSMBConnect(void)
 
 static int ethSMBDisconnect(void)
 {
-    int ret;
+    int retClose, retLogoff;
 
-    // closing share
-    ret = fileXioDevctl(ethBase, SMB_DEVCTL_CLOSESHARE, NULL, 0, NULL, 0);
-    if (ret < 0)
-        return -1;
+    if (!ethBase || !smbModulesLoaded)
+        return 0;
 
-    // logoff/close tcp connection from SMB server:
-    ret = fileXioDevctl(ethBase, SMB_DEVCTL_LOGOFF, NULL, 0, NULL, 0);
-    if (ret < 0)
+    // Always attempt BOTH close-share and logoff so a previous half-open session
+    // (e.g., LOGON succeeded but OPENSHARE failed with 303) never leaves a stale socket.
+    retClose = fileXioDevctl(ethBase, SMB_DEVCTL_CLOSESHARE, NULL, 0, NULL, 0);
+    retLogoff = fileXioDevctl(ethBase, SMB_DEVCTL_LOGOFF, NULL, 0, NULL, 0);
+
+    if (retLogoff < 0)
         return -2;
+    if (retClose < 0)
+        return -1;
 
     return 0;
 }
@@ -243,8 +270,19 @@ static void ethInitSMB(void)
 {
     int ret;
 
+    if (!ethBase)
+        ethBase = "smb0:";
+
+    // Cleanly close any previous SMB share/TCP session on the IO thread before reconnecting
+    if (smbModulesLoaded && (ethReconnectPending || gNetworkStartup == 0 || gNetworkStartup >= ERROR_ETH_SMB_LOGON)) {
+        ethSMBDisconnect();
+    }
+    ethReconnectPending = 0;
+
     WaitSema(ethInitSemaID);
     ret = ethInitApplyConfig();
+    if (ret == 0)
+        ethReadNetConfig();
     SignalSema(ethInitSemaID);
 
     if (ret != 0) {
@@ -265,6 +303,16 @@ static void ethInitSMB(void)
         lngAddLanguages(path, "\\", ethGameList.mode);
 
         sbCreateFolders(ethPrefix, 1);
+
+        // Always trigger a fresh SMB game list scan immediately after connecting
+        ethULSizePrev = -2;
+        ethModifiedCDPrev = 0;
+        ethModifiedDVDPrev = 0;
+        ioPutRequest(IO_MENU_UPDATE_DEFFERED, &ethGameList.mode);
+    } else if (!gPCShareName[0] && gNetworkStartup >= ERROR_ETH_SMB_OPENSHARE) {
+        // Connected to server without share name: refresh share list
+        ethULSizePrev = -2;
+        ioPutRequest(IO_MENU_UPDATE_DEFFERED, &ethGameList.mode);
     } else if (gPCShareName[0] || !(gNetworkStartup >= ERROR_ETH_SMB_OPENSHARE)) {
         ethDisplayErrorStatus();
     }
@@ -321,6 +369,8 @@ void ethDeinitModules(void)
         nbnsDeinit();
         NetManDeinit();
         ethModulesLoaded = 0;
+        smbModulesLoaded = 0;
+        ethReconnectPending = 0;
         gNetworkStartup = ERROR_ETH_NOT_STARTED;
 
         if (ethInitSemaID >= 0) {
@@ -405,6 +455,7 @@ static void smbLoadModules(void)
             LOG("[NBNS]:\n");
             sysLoadModuleBuffer(&nbns_irx, size_nbns_irx, 0, NULL);
             nbnsInit();
+            smbModulesLoaded = 1;
 
             LOG("SMBSUPPORT Modules loaded\n");
             ethInitSMB();
@@ -415,12 +466,35 @@ static void smbLoadModules(void)
     ethDisplayErrorStatus();
 }
 
+void ethForceReconnect(void)
+{
+    ethReconnectPending = 1;
+    if (smbModulesLoaded) {
+        gNetworkStartup = ERROR_ETH_SMB_CONN;
+    }
+}
+
+int ethHasPendingReconnect(void)
+{
+    return (int)ethReconnectPending;
+}
+
+void ethRequestRefresh(void)
+{
+    ethULSizePrev = -2;
+    ethModifiedCDPrev = 0;
+    ethModifiedDVDPrev = 0;
+}
+
 void ethInit(item_list_t *itemList)
 {
     if (ethInitSema() < 0)
         return;
 
-    if (gNetworkStartup >= ERROR_ETH_SMB_CONN) {
+    ethBase = "smb0:";
+    ethGameList.enabled = 1;
+
+    if (smbModulesLoaded) {
         LOG("ETHSUPPORT Re-Init\n");
         thmReinit(ethBase);
         ethULSizePrev = -2;
@@ -428,7 +502,6 @@ void ethInit(item_list_t *itemList)
         ioPutRequest(IO_CUSTOM_SIMPLEACTION, &ethInitSMB);
     } else {
         LOG("ETHSUPPORT Init\n");
-        ethBase = "smb0:";
         ethULSizePrev = -2;
         ethModifiedCDPrev = 0;
         ethModifiedDVDPrev = 0;
@@ -437,7 +510,6 @@ void ethInit(item_list_t *itemList)
         configGetInt(configGetByType(CONFIG_OPL), "eth_frames_delay", &ethGameList.delay);
         gNetworkStartup = ERROR_ETH_NOT_STARTED;
         ioPutRequest(IO_CUSTOM_SIMPLEACTION, &smbLoadModules);
-        ethGameList.enabled = 1;
     }
 }
 
@@ -812,6 +884,14 @@ static int ethReadNetConfig(void)
     return result;
 }
 
+void ethGetCachedIP(u8 *ip_address)
+{
+    ip_address[0] = ip4_addr1(&lastIP);
+    ip_address[1] = ip4_addr2(&lastIP);
+    ip_address[2] = ip4_addr3(&lastIP);
+    ip_address[3] = ip4_addr4(&lastIP);
+}
+
 int ethGetNetConfig(u8 *ip_address, u8 *netmask, u8 *gateway)
 {
     int result;
@@ -927,7 +1007,12 @@ int ethGetDHCPStatus(void)
 
     if ((result = ps2ip_getconfig("sm0", &ip_info)) >= 0) {
         if (ip_info.dhcp_enabled) {
-            result = (ip_info.dhcp_status == DHCP_STATE_BOUND || (ip_info.dhcp_status == DHCP_STATE_OFF));
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+            struct ip4_addr cur_ip = *(struct ip4_addr *)&ip_info.ipaddr;
+#pragma GCC diagnostic pop
+            /* Must actually be BOUND with a non-zero IP (do NOT accept DHCP_STATE_OFF with 0.0.0.0!) */
+            result = (ip_info.dhcp_status == DHCP_STATE_BOUND && !ip4_addr_isany(&cur_ip));
         } else
             result = -1;
     }
